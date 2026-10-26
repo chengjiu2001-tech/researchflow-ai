@@ -1,9 +1,12 @@
 from decimal import Decimal
 
 import pytest
+from sqlalchemy import select
 
+from researchflow.enums import PlanStatus, WatchStatus
 from researchflow.llm.gateway import LLMResult, LLMUsage
-from researchflow.models import ModelCall, Watch
+from researchflow.llm.plan_agent import PLAN_PROMPT_VERSION
+from researchflow.models import ModelCall, PlanVersion, Watch
 from researchflow.services.compiler import (
     FieldSpec,
     PlanDraft,
@@ -11,6 +14,7 @@ from researchflow.services.compiler import (
     SourceQuery,
 )
 from researchflow.services.plans import (
+    PlanError,
     create_plan_request,
     edit_plan,
     generate_plan_for_version,
@@ -51,8 +55,7 @@ def draft() -> PlanDraft:
     )
 
 
-@pytest.mark.asyncio
-async def test_plan_request_generates_validated_version_and_records_usage(db_session):
+async def make_watch(db_session) -> Watch:
     watch = Watch(
         name="Agent memory",
         question="How do agents remember?",
@@ -64,6 +67,25 @@ async def test_plan_request_generates_validated_version_and_records_usage(db_ses
     )
     db_session.add(watch)
     await db_session.commit()
+    return watch
+
+
+async def open_plan_heads(db_session, watch_id) -> list[PlanVersion]:
+    return list(
+        await db_session.scalars(
+            select(PlanVersion).where(
+                PlanVersion.watch_id == watch_id,
+                PlanVersion.status.in_(
+                    [PlanStatus.DRAFT.value, PlanStatus.VALIDATED.value]
+                ),
+            )
+        )
+    )
+
+
+@pytest.mark.asyncio
+async def test_plan_request_generates_validated_version_and_records_usage(db_session):
+    watch = await make_watch(db_session)
 
     plan = await create_plan_request(db_session, watch.id)
     assert plan.status == "DRAFT"
@@ -76,21 +98,12 @@ async def test_plan_request_generates_validated_version_and_records_usage(db_ses
     calls = (await db_session.execute(ModelCall.__table__.select())).all()
     assert len(calls) == 1
     assert calls[0].cost_usd == Decimal("0.000100")
+    assert calls[0].prompt_version == PLAN_PROMPT_VERSION
 
 
 @pytest.mark.asyncio
 async def test_edit_plan_creates_a_new_validated_version(db_session):
-    watch = Watch(
-        name="Agent memory",
-        question="How do agents remember?",
-        description="",
-        sources=["openalex", "arxiv"],
-        time_range={},
-        schedule_json={},
-        budget_json={},
-    )
-    db_session.add(watch)
-    await db_session.commit()
+    watch = await make_watch(db_session)
 
     first = await create_plan_request(db_session, watch.id)
     await generate_plan_for_version(db_session, first.id, FakePlanGateway(draft()))
@@ -102,3 +115,133 @@ async def test_edit_plan_creates_a_new_validated_version(db_session):
     assert second.plan_json["summary"] == "edited summary"
     await db_session.refresh(first)
     assert first.status == "SUPERSEDED"
+    heads = await open_plan_heads(db_session, watch.id)
+    assert [head.id for head in heads] == [second.id]
+
+
+@pytest.mark.asyncio
+async def test_generate_rejects_archived_watch_without_calling_model(db_session):
+    watch = await make_watch(db_session)
+    plan = await create_plan_request(db_session, watch.id)
+    plan_id = plan.id
+    watch.status = WatchStatus.ARCHIVED.value
+    await db_session.commit()
+
+    with pytest.raises(PlanError) as exc:
+        await generate_plan_for_version(db_session, plan_id, FakePlanGateway(draft()))
+
+    assert exc.value.code == "WATCH_ARCHIVED"
+    calls = (await db_session.execute(ModelCall.__table__.select())).all()
+    assert calls == []
+    stored = await db_session.get(PlanVersion, plan_id)
+    assert stored.status == PlanStatus.DRAFT.value
+    assert stored.plan_json == {}
+
+
+@pytest.mark.asyncio
+async def test_edit_rejects_archived_watch(db_session):
+    watch = await make_watch(db_session)
+    plan = await create_plan_request(db_session, watch.id)
+    watch_id = watch.id
+    watch.status = WatchStatus.ARCHIVED.value
+    await db_session.commit()
+
+    with pytest.raises(PlanError) as exc:
+        await edit_plan(db_session, watch_id, plan.version, draft())
+
+    assert exc.value.code == "WATCH_ARCHIVED"
+    heads = await open_plan_heads(db_session, watch_id)
+    assert [head.version for head in heads] == [plan.version]
+
+
+@pytest.mark.asyncio
+async def test_edit_rejects_stale_non_latest_version(db_session):
+    watch = await make_watch(db_session)
+    first = await create_plan_request(db_session, watch.id)
+    await generate_plan_for_version(db_session, first.id, FakePlanGateway(draft()))
+    second = await create_plan_request(db_session, watch.id)
+
+    with pytest.raises(PlanError) as exc:
+        await edit_plan(db_session, watch.id, first.version, draft())
+
+    assert exc.value.code == "PLAN_VERSION_STALE"
+    heads = await open_plan_heads(db_session, watch.id)
+    assert [head.version for head in heads] == [second.version]
+
+
+@pytest.mark.asyncio
+async def test_edit_supersedes_every_other_open_version(db_session):
+    watch = await make_watch(db_session)
+    first = await create_plan_request(db_session, watch.id)
+    await generate_plan_for_version(db_session, first.id, FakePlanGateway(draft()))
+    second = await create_plan_request(db_session, watch.id)
+    # Simulate the fork the stale-edit guard now prevents: two validated heads.
+    first.status = PlanStatus.VALIDATED.value
+    second.status = PlanStatus.VALIDATED.value
+    await db_session.commit()
+
+    third = await edit_plan(db_session, watch.id, second.version, draft())
+
+    assert third.version == 3
+    rows = list(
+        await db_session.scalars(
+            select(PlanVersion).where(PlanVersion.watch_id == watch.id)
+        )
+    )
+    statuses = {row.version: row.status for row in rows}
+    assert statuses == {
+        1: PlanStatus.SUPERSEDED.value,
+        2: PlanStatus.SUPERSEDED.value,
+        3: PlanStatus.VALIDATED.value,
+    }
+    heads = await open_plan_heads(db_session, watch.id)
+    assert [head.id for head in heads] == [third.id]
+
+
+@pytest.mark.asyncio
+async def test_post_call_failure_still_records_usage(db_session, monkeypatch):
+    watch = await make_watch(db_session)
+    plan = await create_plan_request(db_session, watch.id)
+    plan_id = plan.id
+
+    def explode(*args, **kwargs):
+        raise RuntimeError("post-call failure")
+
+    monkeypatch.setattr("researchflow.services.plans.compile_plan", explode)
+
+    with pytest.raises(RuntimeError, match="post-call failure"):
+        await generate_plan_for_version(db_session, plan_id, FakePlanGateway(draft()))
+
+    calls = (await db_session.execute(ModelCall.__table__.select())).all()
+    assert len(calls) == 1
+    assert calls[0].cost_usd == Decimal("0.000100")
+    assert calls[0].prompt_version == PLAN_PROMPT_VERSION
+    stored = await db_session.get(PlanVersion, plan_id)
+    assert stored.status == PlanStatus.DRAFT.value
+    assert stored.plan_json == {}
+
+
+@pytest.mark.asyncio
+async def test_ledger_failure_does_not_replace_the_original_error(db_session, monkeypatch):
+    watch = await make_watch(db_session)
+    plan = await create_plan_request(db_session, watch.id)
+    plan_id = plan.id
+
+    def explode_compile(*args, **kwargs):
+        raise RuntimeError("post-call failure")
+
+    def explode_record(*args, **kwargs):
+        raise RuntimeError("ledger failure")
+
+    monkeypatch.setattr("researchflow.services.plans.compile_plan", explode_compile)
+    monkeypatch.setattr(
+        "researchflow.services.plans.record_model_call", explode_record
+    )
+
+    with pytest.raises(RuntimeError, match="post-call failure"):
+        await generate_plan_for_version(db_session, plan_id, FakePlanGateway(draft()))
+
+    calls = (await db_session.execute(ModelCall.__table__.select())).all()
+    assert calls == []
+    stored = await db_session.get(PlanVersion, plan_id)
+    assert stored.status == PlanStatus.DRAFT.value

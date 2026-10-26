@@ -1,5 +1,7 @@
 from datetime import date
 
+import pytest
+
 from researchflow.services.compiler import (
     FieldSpec,
     PlanDraft,
@@ -57,6 +59,48 @@ def test_query_cannot_be_a_url():
     validation = compile_plan(draft, {"openalex", "arxiv"})
     assert validation.valid is False
     assert any("URL" in error for error in validation.errors)
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "ftp://evil.example/search",
+        "file:///tmp/paper-list",
+        "//evil.example/search",
+        "http ://evil.example/search",
+        "https : // evil.example/search",
+        "www.evil.example/search",
+    ],
+)
+def test_query_url_variants_are_rejected(query):
+    draft = valid_draft().model_copy(
+        update={
+            "source_queries": [
+                SourceQuery(source="openalex", query=query),
+                SourceQuery(source="arxiv", query="all:memory"),
+            ]
+        }
+    )
+    validation = compile_plan(draft, {"openalex", "arxiv"})
+    assert validation.valid is False
+    assert any("URL" in error for error in validation.errors)
+
+
+def test_query_with_punctuation_is_still_valid():
+    draft = valid_draft().model_copy(
+        update={
+            "source_queries": [
+                SourceQuery(
+                    source="openalex",
+                    query='"agent memory" AND (survey OR review) -benchmark?',
+                ),
+                SourceQuery(source="arxiv", query='all:"agent memory" AND cat:cs.AI'),
+            ]
+        }
+    )
+    validation = compile_plan(draft, {"openalex", "arxiv"})
+    assert validation.valid is True
+    assert validation.errors == []
 
 
 def test_duplicate_field_keys_are_rejected():

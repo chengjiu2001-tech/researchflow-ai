@@ -48,6 +48,18 @@ ARXIV_FIELD_PREFIX = re.compile(
     r"(?i)\b(?:all|ti|au|abs|co|jr|cat|rn|id|submittedDate|lastUpdatedDate)\s*:"
 )
 ARXIV_STYLE_PREFIX = re.compile(r"(?i)\b(?:all|ti|au|abs|co|cat)\s*:")
+URL_SCHEME = re.compile(r"[a-z][a-z0-9+.-]*://")
+
+
+def _contains_url(query: str) -> bool:
+    # Compact whitespace so obfuscated forms such as "http ://" are still
+    # detected, then reject any URI scheme, protocol-relative URL, or www URL.
+    compacted = re.sub(r"\s+", "", query).lower()
+    return (
+        URL_SCHEME.search(compacted) is not None
+        or "//" in compacted
+        or "www." in compacted
+    )
 
 
 def compile_plan(draft: PlanDraft, allowed_sources: set[str]) -> PlanValidation:
@@ -68,8 +80,7 @@ def compile_plan(draft: PlanDraft, allowed_sources: set[str]) -> PlanValidation:
     for query in draft.source_queries:
         if query.source not in sources:
             errors.append(f"query source not declared in sources: {query.source}")
-        lowered = query.query.lower()
-        if "http://" in lowered or "https://" in lowered:
+        if _contains_url(query.query):
             errors.append(f"query for {query.source} must not contain a URL")
         if not query.query.strip():
             errors.append(f"query for {query.source} is empty")
