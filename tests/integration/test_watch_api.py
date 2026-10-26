@@ -1,9 +1,13 @@
+import uuid
+
 import pytest
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select
 
 from researchflow.api.watches import Schedule, TimeRange, WatchCreate
 from researchflow.db import get_session
 from researchflow.main import create_app
+from researchflow.models import Watch
 
 
 class SessionOverride:
@@ -176,6 +180,38 @@ async def test_partial_nested_patch_preserves_unsupplied_siblings(db_session):
         )
         assert null_reset.status_code == 200
         assert null_reset.json()["time_range"] == {"from": None, "to": "2025-06-30"}
+
+
+@pytest.mark.asyncio
+async def test_patch_time_range_rejects_inverted_merged_range(db_session):
+    initial_time_range = {"from": "2024-01-01", "to": "2025-01-01"}
+    app = make_app(db_session)
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        created = await client.post(
+            "/api/v1/watches",
+            json={
+                "name": "guard merged time range",
+                "question": "merged time ranges must remain ordered",
+                "sources": ["openalex"],
+                "time_range": initial_time_range,
+            },
+        )
+        assert created.status_code == 201
+        watch = created.json()
+        assert watch["time_range"] == initial_time_range
+
+        rejected = await client.patch(
+            f"/api/v1/watches/{watch['id']}",
+            json={"time_range": {"from": "2026-01-01"}},
+        )
+        assert rejected.status_code == 422, rejected.text
+        assert rejected.json()["detail"]["code"] == "INVALID_TIME_RANGE"
+
+    stored_range = await db_session.scalar(
+        select(Watch.time_range).where(Watch.id == uuid.UUID(watch["id"]))
+    )
+    assert stored_range == initial_time_range
 
 
 @pytest.mark.asyncio

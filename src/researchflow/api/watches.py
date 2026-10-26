@@ -4,7 +4,7 @@ from datetime import date
 from typing import Annotated, Any, Literal, Self
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -216,7 +216,14 @@ async def patch_watch(
     if payload.description is not None:
         watch.description = payload.description
     if payload.time_range is not None:
-        watch.time_range = _merge_patch(watch.time_range, payload.time_range, by_alias=True)
+        merged_time_range = _merge_patch(watch.time_range, payload.time_range, by_alias=True)
+        try:
+            time_range = TimeRange.model_validate(merged_time_range)
+        except ValidationError:
+            raise HTTPException(
+                status_code=422, detail={"code": "INVALID_TIME_RANGE"}
+            ) from None
+        watch.time_range = time_range.model_dump(by_alias=True, mode="json")
     if payload.schedule is not None:
         watch.schedule_json = _merge_patch(watch.schedule_json, payload.schedule)
     if payload.budget is not None:
