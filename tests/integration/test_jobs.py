@@ -2,6 +2,7 @@ import asyncio
 from datetime import timedelta
 
 import pytest
+from sqlalchemy import inspect, select
 
 from researchflow.jobs import claim_job, enqueue_job, fail_job, run_available_once
 from researchflow.models import Job, utcnow
@@ -76,10 +77,114 @@ async def test_run_available_once_dispatches_handler(db_factory):
 
     async def handler(session, job: Job) -> None:
         seen.append(job.kind)
+        await session.execute(select(1))
 
     async with db_factory() as session:
-        await enqueue_job(session, "noop", {})
+        job = await enqueue_job(session, "noop", {})
+        job_id = job.id
 
     ran = await run_available_once(db_factory, {"noop": handler}, worker_id="test")
     assert ran is True
     assert seen == ["noop"]
+
+    async with db_factory() as session:
+        job = await session.get(Job, job_id)
+        assert job is not None
+        assert job.status == "SUCCEEDED"
+        assert job.lease_until is None
+
+
+@pytest.mark.asyncio
+async def test_handler_failure_requeues_job_after_session_rollback(db_factory):
+    async def handler(session, job: Job) -> None:
+        await session.execute(select(1))
+        raise ValueError("boom")
+
+    async with db_factory() as session:
+        job = await enqueue_job(session, "boom", {})
+        job_id = job.id
+
+    ran = await run_available_once(db_factory, {"boom": handler}, worker_id="test")
+    assert ran is True
+
+    async with db_factory() as session:
+        job = await session.get(Job, job_id)
+        assert job is not None
+        assert job.status == "PENDING"
+        assert job.status != "RUNNING"
+        assert job.attempts == 1
+        assert job.lease_until is None
+        assert job.last_error is not None
+        assert "ValueError" in job.last_error
+        assert "boom" in job.last_error
+
+
+@pytest.mark.asyncio
+async def test_handler_failure_at_max_attempts_marks_job_failed(db_factory):
+    async def handler(session, job: Job) -> None:
+        await session.execute(select(1))
+        raise ValueError("boom")
+
+    async with db_factory() as session:
+        job = await enqueue_job(session, "boom", {})
+        job.max_attempts = 1
+        await session.commit()
+        job_id = job.id
+
+    ran = await run_available_once(db_factory, {"boom": handler}, worker_id="test")
+    assert ran is True
+
+    async with db_factory() as session:
+        job = await session.get(Job, job_id)
+        assert job is not None
+        assert job.status == "FAILED"
+        assert job.attempts == 1
+        assert job.lease_until is None
+        assert job.last_error is not None
+        assert "ValueError" in job.last_error
+
+
+@pytest.mark.asyncio
+async def test_fail_job_after_rollback_updates_persisted_job(db_factory):
+    async with db_factory() as session:
+        job = await enqueue_job(session, "noop", {})
+        job_id = job.id
+        claimed = await claim_job(session, lease_seconds=60, worker_id="test")
+        assert claimed is not None
+        assert claimed.id == job_id
+
+        await session.execute(select(1))
+        await session.rollback()
+        assert inspect(claimed).expired is True
+
+        before = utcnow()
+        await fail_job(session, claimed, "boom")
+
+    async with db_factory() as session:
+        job = await session.get(Job, job_id)
+        assert job is not None
+        assert job.status == "PENDING"
+        assert job.attempts == 1
+        assert job.lease_until is None
+        assert job.last_error == "boom"
+        assert job.available_at > before
+
+
+@pytest.mark.asyncio
+async def test_fail_job_retry_sets_future_available_at_and_truncates_error(db_factory):
+    async with db_factory() as session:
+        job = await enqueue_job(session, "noop", {})
+        job_id = job.id
+        claimed = await claim_job(session, lease_seconds=60, worker_id="test")
+        assert claimed is not None
+        before = utcnow()
+        await fail_job(session, claimed, "x" * 5000)
+
+    async with db_factory() as session:
+        job = await session.get(Job, job_id)
+        assert job is not None
+        assert job.status == "PENDING"
+        assert job.attempts == 1
+        assert job.lease_until is None
+        assert job.last_error == "x" * 4000
+        assert job.available_at > before
