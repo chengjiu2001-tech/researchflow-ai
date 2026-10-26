@@ -1,9 +1,10 @@
+import re
 import uuid
 from datetime import date
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal, Self
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -15,25 +16,59 @@ router = APIRouter(prefix="/watches", tags=["watches"])
 ALLOWED_SOURCES = {"openalex", "arxiv"}
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
 
+DAY_PATTERN = re.compile(r"^(?:MON|TUE|WED|THU|FRI|SAT|SUN|[1-9]|[12][0-9]|3[01])$")
+TIME_PATTERN = re.compile(r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
+
 
 class TimeRange(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
     from_: date | None = Field(default=None, alias="from")
     to: date | None = None
 
+    @model_validator(mode="after")
+    def from_not_after_to(self) -> Self:
+        if self.from_ is not None and self.to is not None and self.from_ > self.to:
+            raise ValueError("time_range.from must not be after time_range.to")
+        return self
+
 
 class Schedule(BaseModel):
     frequency: Literal["weekly", "monthly"] = "weekly"
     day: str = "SUN"
     time: str = "20:00"
-    timezone: str = "Asia/Shanghai"
+    timezone: Literal["Asia/Shanghai"] = "Asia/Shanghai"
     catch_up: bool = False
+
+    @field_validator("day")
+    @classmethod
+    def valid_day(cls, value: str) -> str:
+        normalized = value.upper()
+        if not DAY_PATTERN.fullmatch(normalized):
+            raise ValueError("day must be a weekday (MON..SUN) or day of month (1..31)")
+        return normalized
+
+    @field_validator("time")
+    @classmethod
+    def valid_time(cls, value: str) -> str:
+        if not TIME_PATTERN.fullmatch(value):
+            raise ValueError("time must use 24-hour HH:MM format")
+        return value
 
 
 class Budget(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
     weekly_usd: float = Field(default=3.0, ge=0)
     baseline_usd: float = Field(default=10.0, ge=0)
     hard_stop: bool = True
+
+
+def _strip_required_text(value: Any) -> Any:
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("must not be blank")
+        return stripped
+    return value
 
 
 class WatchCreate(BaseModel):
@@ -44,6 +79,11 @@ class WatchCreate(BaseModel):
     time_range: TimeRange = Field(default_factory=TimeRange)
     schedule: Schedule = Field(default_factory=Schedule)
     budget: Budget = Field(default_factory=Budget)
+
+    @field_validator("name", "question", mode="before")
+    @classmethod
+    def non_blank_text(cls, value: Any) -> Any:
+        return _strip_required_text(value)
 
     @field_validator("sources")
     @classmethod
@@ -64,6 +104,11 @@ class WatchPatch(BaseModel):
     time_range: TimeRange | None = None
     schedule: Schedule | None = None
     budget: Budget | None = None
+
+    @field_validator("name", "question", mode="before")
+    @classmethod
+    def non_blank_text(cls, value: Any) -> Any:
+        return _strip_required_text(value)
 
 
 class WatchOut(BaseModel):
@@ -96,6 +141,17 @@ def watch_to_out(watch: Watch) -> WatchOut:
         active_schema_version_id=watch.active_schema_version_id,
         current_dataset_version_id=watch.current_dataset_version_id,
     )
+
+
+def _merge_patch(
+    existing: dict[str, Any] | None,
+    patch: BaseModel,
+    *,
+    by_alias: bool = False,
+) -> dict[str, Any]:
+    merged = dict(existing or {})
+    merged.update(patch.model_dump(exclude_unset=True, by_alias=by_alias, mode="json"))
+    return merged
 
 
 async def _get_watch(session: AsyncSession, watch_id: uuid.UUID) -> Watch:
@@ -160,11 +216,11 @@ async def patch_watch(
     if payload.description is not None:
         watch.description = payload.description
     if payload.time_range is not None:
-        watch.time_range = payload.time_range.model_dump(by_alias=True, mode="json")
+        watch.time_range = _merge_patch(watch.time_range, payload.time_range, by_alias=True)
     if payload.schedule is not None:
-        watch.schedule_json = payload.schedule.model_dump(mode="json")
+        watch.schedule_json = _merge_patch(watch.schedule_json, payload.schedule)
     if payload.budget is not None:
-        watch.budget_json = payload.budget.model_dump(mode="json")
+        watch.budget_json = _merge_patch(watch.budget_json, payload.budget)
     await session.commit()
     await session.refresh(watch)
     return watch_to_out(watch)
