@@ -14,9 +14,7 @@ class Settings(BaseSettings):
 
     app_name: str = "ResearchFlow AI"
     environment: str = "dev"
-    database_url: str = (
-        "postgresql+asyncpg://researchflow:researchflow@localhost:5432/researchflow"
-    )
+    database_url: str = "postgresql+asyncpg://researchflow@localhost:5432/researchflow"
     deepseek_base_url: str = "https://api.deepseek.com"
     deepseek_api_key: SecretStr = SecretStr("")
     deepseek_plan_model: str = "deepseek-v4-pro"

@@ -6,13 +6,18 @@ from alembic import context
 from sqlalchemy import pool
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
+from researchflow.config import get_settings
 from researchflow.models import Base
 
 config = context.config
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-url = os.getenv("DATABASE_URL") or config.get_main_option("sqlalchemy.url")
+url = (os.getenv("DATABASE_URL") or get_settings().database_url or "").strip()
+if not url:
+    raise RuntimeError(
+        "DATABASE_URL is required to run migrations; set it in the environment or .env"
+    )
 config.set_main_option("sqlalchemy.url", url)
 target_metadata = Base.metadata
 
