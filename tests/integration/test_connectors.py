@@ -1,3 +1,4 @@
+import logging
 from datetime import date
 from pathlib import Path
 
@@ -5,6 +6,7 @@ import httpx
 import pytest
 import respx
 
+from researchflow.config import Settings
 from researchflow.connectors.arxiv import ArxivConnector
 from researchflow.connectors.base import ConnectorError, SearchSpec
 from researchflow.connectors.openalex import OpenAlexConnector
@@ -67,6 +69,57 @@ async def test_openalex_without_key_uses_numbered_pages():
     assert request.url.params["page"] == "1"
     assert "cursor" not in request.url.params
     assert page.next_cursor == "2"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_openalex_from_settings_uses_configured_url_and_key():
+    body = (FIXTURES / "openalex_page.json").read_text(encoding="utf-8")
+    route = respx.get("https://openalex.test/works").mock(
+        return_value=httpx.Response(200, text=body)
+    )
+    settings = Settings(
+        _env_file=None,
+        openalex_base_url="https://openalex.test",
+        openalex_api_key="settings-key",
+    )
+    async with httpx.AsyncClient() as client:
+        connector = OpenAlexConnector.from_settings(client, settings)
+        page = await connector.search(SearchSpec(query="agent memory"))
+
+    assert connector.base_url == "https://openalex.test"
+    assert connector.api_key == "settings-key"
+    assert connector.capabilities.supports_cursor is True
+    assert page.next_cursor == "cursor-2"
+    request = route.calls[0].request
+    assert request.headers["Authorization"] == "Bearer settings-key"
+    assert "api_key" not in request.url.params
+    assert request.url.params["cursor"] == "*"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_openalex_api_key_uses_bearer_header_and_is_not_logged(caplog):
+    secret = "super-secret-openalex-key"
+    body = (FIXTURES / "openalex_page.json").read_text(encoding="utf-8")
+    route = respx.get("https://api.openalex.org/works").mock(
+        return_value=httpx.Response(200, text=body)
+    )
+    async with httpx.AsyncClient() as client:
+        connector = OpenAlexConnector(
+            client,
+            base_url="https://api.openalex.org",
+            api_key=secret,
+        )
+        with caplog.at_level(logging.INFO, logger="httpx"):
+            await connector.search(SearchSpec(query="agent memory"))
+
+    request = route.calls[0].request
+    assert request.headers["Authorization"] == f"Bearer {secret}"
+    assert "api_key" not in request.url.params
+    assert any("HTTP Request" in message for message in caplog.messages)
+    assert secret not in caplog.text
+    assert "Bearer" not in caplog.text
 
 
 @pytest.mark.asyncio
@@ -180,6 +233,36 @@ async def test_arxiv_parses_version_and_normalizes_whitespace():
     assert page.next_cursor is None
     search_query = route.calls[0].request.url.params["search_query"]
     assert "submittedDate:[202401010000 TO 202512312359]" in search_query
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_arxiv_from_settings_uses_configured_url_user_agent_and_interval():
+    body = (FIXTURES / "arxiv_page.xml").read_text(encoding="utf-8")
+    route = respx.get("https://arxiv.test/api/query").mock(
+        return_value=httpx.Response(200, text=body)
+    )
+    delays: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        delays.append(delay)
+
+    settings = Settings(
+        _env_file=None,
+        arxiv_base_url="https://arxiv.test/api/query",
+        arxiv_user_agent="ResearchFlowTest/9.9 (mailto:test@example.org)",
+    )
+    async with httpx.AsyncClient() as client:
+        connector = ArxivConnector.from_settings(client, settings, sleep=fake_sleep)
+        page = await connector.search(SearchSpec(query="all:agent memory", page_size=25))
+
+    assert connector.base_url == "https://arxiv.test/api/query"
+    assert connector.user_agent == "ResearchFlowTest/9.9 (mailto:test@example.org)"
+    assert connector.min_interval == 3.0
+    assert page.papers[0].source_record_id == "2501.01234v2"
+    request = route.calls[0].request
+    assert request.headers["User-Agent"] == "ResearchFlowTest/9.9 (mailto:test@example.org)"
+    assert delays == []
 
 
 @pytest.mark.asyncio

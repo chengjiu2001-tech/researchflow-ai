@@ -4,6 +4,7 @@ from typing import Any
 
 import httpx
 
+from researchflow.config import Settings
 from researchflow.connectors.base import (
     ConnectorCapabilities,
     ConnectorError,
@@ -93,6 +94,22 @@ class OpenAlexConnector:
             max_page_size=MAX_PAGE_SIZE,
         )
 
+    @classmethod
+    def from_settings(
+        cls,
+        client: httpx.AsyncClient,
+        settings: Settings,
+        *,
+        sleep: Sleep = asyncio.sleep,
+    ) -> "OpenAlexConnector":
+        """Build the production connector from configured base URL and secret."""
+        return cls(
+            client,
+            base_url=settings.openalex_base_url,
+            api_key=settings.openalex_api_key.get_secret_value() or None,
+            sleep=sleep,
+        )
+
     async def search(self, spec: SearchSpec) -> SearchPage:
         page_size = max(1, min(spec.page_size, self.capabilities.max_page_size))
         filters = ["type:article"]
@@ -106,8 +123,11 @@ class OpenAlexConnector:
             "filter": ",".join(filters),
         }
         page = 1
+        headers: dict[str, str] | None = None
         if self.api_key:
-            params["api_key"] = self.api_key
+            # Keep the key out of the URL so httpx INFO request logs cannot
+            # leak it; OpenAlex accepts the official Bearer form.
+            headers = {"Authorization": f"Bearer {self.api_key}"}
             params["cursor"] = spec.cursor or "*"
         else:
             page = self._page_number(spec.cursor)
@@ -117,6 +137,7 @@ class OpenAlexConnector:
             self.client,
             f"{self.base_url}/works",
             params=params,
+            headers=headers,
             sleep=self.sleep,
         )
         try:

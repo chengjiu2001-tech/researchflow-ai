@@ -5,6 +5,7 @@ from datetime import UTC, date, datetime
 
 import httpx
 
+from researchflow.config import Settings
 from researchflow.connectors.base import (
     ConnectorCapabilities,
     ConnectorError,
@@ -88,6 +89,22 @@ class ArxivConnector:
         self._throttle_lock = asyncio.Lock()
         self._request_lock = asyncio.Lock()
         self._last_attempt: float | None = None
+
+    @classmethod
+    def from_settings(
+        cls,
+        client: httpx.AsyncClient,
+        settings: Settings,
+        *,
+        sleep: Sleep = asyncio.sleep,
+    ) -> "ArxivConnector":
+        """Build the production connector from configured base URL and user agent."""
+        return cls(
+            client,
+            base_url=settings.arxiv_base_url,
+            user_agent=settings.arxiv_user_agent,
+            sleep=sleep,
+        )
 
     async def _throttle(self) -> None:
         async with self._throttle_lock:
