@@ -1,0 +1,29 @@
+{
+  "meta": {"count": 2, "next_cursor": "cursor-2"},
+  "results": [
+    {
+      "id": "https://openalex.org/W100",
+      "doi": "https://doi.org/10.1234/ABC",
+      "title": "Long-term memory for agents",
+      "abstract_inverted_index": {
+        "We": [0],
+        "study": [1],
+        "agent": [2],
+        "memory.": [3]
+      },
+      "publication_date": "2025-02-03",
+      "updated_date": "2025-02-04T10:00:00.000000",
+      "authorships": [
+        {"author": {"display_name": "Ada Lovelace"}},
+        {"author": {"display_name": "Grace Hopper"}}
+      ],
+      "primary_location": {
+        "landing_page_url": "https://example.org/paper/100",
+        "license": "cc-by",
+        "source": {"display_name": "Example Journal"}
+      },
+      "open_access": {"oa_status": "gold", "oa_url": "https://example.org/paper/100.pdf"},
+      "type": "article"
+    }
+  ]
+}

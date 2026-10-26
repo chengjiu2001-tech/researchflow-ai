@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom"
+      xmlns:arxiv="http://arxiv.org/schemas/atom">
+  <title>ArXiv Query Results</title>
+  <entry>
+    <id>http://arxiv.org/abs/2501.01234v2</id>
+    <updated>2025-01-05T12:00:00Z</updated>
+    <published>2025-01-03T09:00:00Z</published>
+    <title>Memory Architectures for Long-Horizon Agents</title>
+    <summary>
+      We present a two-tier memory architecture for long-horizon agents.
+      The system combines working memory with episodic retrieval.
+    </summary>
+    <author><name>Ada Lovelace</name></author>
+    <author><name>Grace Hopper</name></author>
+    <link href="http://arxiv.org/abs/2501.01234v2" rel="alternate" type="text/html"/>
+    <link title="license" href="http://creativecommons.org/licenses/by/4.0/" rel="license"/>
+    <arxiv:doi xmlns:arxiv="http://arxiv.org/schemas/atom">10.1234/ABC</arxiv:doi>
+    <arxiv:primary_category xmlns:arxiv="http://arxiv.org/schemas/atom"
+                            term="cs.AI" scheme="http://arxiv.org/schemas/atom"/>
+  </entry>
+</feed>
