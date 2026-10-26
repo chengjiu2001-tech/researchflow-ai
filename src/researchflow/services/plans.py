@@ -4,10 +4,10 @@ import uuid
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from researchflow.enums import PlanStatus, WatchStatus
+from researchflow.enums import PlanStatus, SchemaStatus, WatchStatus
 from researchflow.llm.gateway import JsonGateway, record_model_call
 from researchflow.llm.plan_agent import PlanAgent
-from researchflow.models import PlanVersion, Watch
+from researchflow.models import PlanVersion, SchemaVersion, Watch, utcnow
 from researchflow.services.compiler import PlanDraft, compile_plan
 
 logger = logging.getLogger(__name__)
@@ -196,3 +196,66 @@ async def edit_plan(
     await session.commit()
     await session.refresh(new_plan)
     return new_plan
+
+
+class ApprovalError(RuntimeError):
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+async def activate_plan(
+    session: AsyncSession,
+    watch: Watch,
+    plan: PlanVersion,
+) -> SchemaVersion:
+    # Check lifecycle state before any validation or mutation so an archived
+    # watch can never activate a plan, even from a stale in-flight request.
+    if watch.status == WatchStatus.ARCHIVED.value:
+        raise ApprovalError("WATCH_ARCHIVED")
+    if plan.status != PlanStatus.VALIDATED.value:
+        raise ApprovalError("PLAN_NOT_VALIDATED")
+    if not (plan.validation_json or {}).get("valid"):
+        raise ApprovalError("PLAN_NOT_VALIDATED")
+    if not (plan.pilot_json or {}).get("success"):
+        raise ApprovalError("PILOT_REQUIRED")
+    if watch.current_dataset_version_id is not None:
+        # Phase 2 will implement impact-preview and apply_mode.
+        raise ApprovalError("IMPACT_PREVIEW_REQUIRED")
+
+    if watch.active_plan_version_id:
+        previous_plan = await session.get(PlanVersion, watch.active_plan_version_id)
+        if previous_plan is not None:
+            previous_plan.status = PlanStatus.SUPERSEDED.value
+    if watch.active_schema_version_id:
+        previous_schema = await session.get(
+            SchemaVersion, watch.active_schema_version_id
+        )
+        if previous_schema is not None:
+            previous_schema.status = SchemaStatus.SUPERSEDED.value
+    await session.flush()
+
+    next_schema_version = (
+        await session.scalar(
+            select(func.coalesce(func.max(SchemaVersion.version), 0)).where(
+                SchemaVersion.watch_id == watch.id
+            )
+        )
+        or 0
+    ) + 1
+    schema = SchemaVersion(
+        watch_id=watch.id,
+        version=next_schema_version,
+        fields_json=plan.plan_json.get("field_schema", []),
+        status=SchemaStatus.ACTIVE.value,
+        activated_at=utcnow(),
+    )
+    session.add(schema)
+    await session.flush()
+    plan.status = PlanStatus.ACTIVE.value
+    plan.approved_at = utcnow()
+    watch.active_plan_version_id = plan.id
+    watch.active_schema_version_id = schema.id
+    watch.status = WatchStatus.ACTIVE.value
+    await session.commit()
+    return schema
