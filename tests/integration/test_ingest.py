@@ -1,9 +1,11 @@
+from dataclasses import replace
 from datetime import date
 
 import pytest
 
 from researchflow.connectors.base import SourcePaper
 from researchflow.models import Paper, PaperIdentifier, PaperSource, SourceRecordSnapshot
+from researchflow.services.identity import content_hash
 from researchflow.services.ingest import IdentityConflict, ingest_source_paper
 
 
@@ -74,7 +76,84 @@ async def test_repeated_ingest_is_idempotent(db_session):
 
     assert first.paper.id == second.paper.id
     assert len((await db_session.execute(Paper.__table__.select())).all()) == 1
-    assert len((await db_session.execute(SourceRecordSnapshot.__table__.select())).all()) == 1
+    snapshots = (await db_session.execute(SourceRecordSnapshot.__table__.select())).all()
+    assert len(snapshots) == 1
+    assert snapshots[0].is_current is True
+
+
+@pytest.mark.asyncio
+async def test_changed_metadata_keeps_a_single_current_snapshot(db_session):
+    from researchflow.models import Watch
+
+    watch = Watch(name="memory", question="agent memory", sources=["openalex"])
+    db_session.add(watch)
+    await db_session.flush()
+    first_source = make_source("openalex", "W1", None, None)
+    await ingest_source_paper(db_session, watch.id, first_source)
+    updated_source = replace(
+        first_source,
+        abstract="A revised two-tier memory architecture.",
+        raw={
+            "id": "W1",
+            "title": "Memory Architectures for Long-Horizon Agents",
+            "revision": 2,
+        },
+    )
+    await ingest_source_paper(db_session, watch.id, updated_source)
+    await db_session.commit()
+
+    snapshots = (await db_session.execute(SourceRecordSnapshot.__table__.select())).all()
+    assert len(snapshots) == 2
+    current = [snapshot for snapshot in snapshots if snapshot.is_current]
+    assert len(current) == 1
+    assert current[0].raw_hash == content_hash(updated_source.raw)
+
+
+@pytest.mark.asyncio
+async def test_reingesting_previous_metadata_promotes_existing_snapshot(db_session):
+    from researchflow.models import Watch
+
+    watch = Watch(name="memory", question="agent memory", sources=["openalex"])
+    db_session.add(watch)
+    await db_session.flush()
+    first_source = make_source("openalex", "W1", None, None)
+    updated_source = replace(first_source, raw={"id": "W1", "revision": 2})
+    await ingest_source_paper(db_session, watch.id, first_source)
+    await ingest_source_paper(db_session, watch.id, updated_source)
+    await ingest_source_paper(db_session, watch.id, first_source)
+    await db_session.commit()
+
+    snapshots = (await db_session.execute(SourceRecordSnapshot.__table__.select())).all()
+    assert len(snapshots) == 2
+    current = [snapshot for snapshot in snapshots if snapshot.is_current]
+    assert len(current) == 1
+    assert current[0].raw_hash == content_hash(first_source.raw)
+
+
+@pytest.mark.asyncio
+async def test_adding_doi_demotes_arxiv_primary_identifier(db_session):
+    from researchflow.models import Watch
+
+    watch = Watch(name="memory", question="agent memory", sources=["arxiv"])
+    db_session.add(watch)
+    await db_session.flush()
+
+    await ingest_source_paper(
+        db_session, watch.id, make_source("arxiv", "2501.01234v1", None, "2501.01234")
+    )
+    await ingest_source_paper(
+        db_session,
+        watch.id,
+        make_source("arxiv", "2501.01234v1", "10.5678/xyz.1", "2501.01234"),
+    )
+    await db_session.commit()
+
+    identifiers = (await db_session.execute(PaperIdentifier.__table__.select())).all()
+    primaries = [row for row in identifiers if row.is_primary]
+    assert len(identifiers) == 2
+    assert len(primaries) == 1
+    assert primaries[0].namespace == "doi"
+    assert primaries[0].identifier == "10.5678/xyz.1"
 
 
 @pytest.mark.asyncio

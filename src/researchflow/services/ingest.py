@@ -55,6 +55,16 @@ async def _ensure_identifier(
         raise IdentityConflict(
             f"{namespace}:{identifier} already belongs to paper {existing.paper_id}"
         )
+    if primary:
+        other_primaries = await session.scalars(
+            select(PaperIdentifier).where(
+                PaperIdentifier.paper_id == paper.id,
+                PaperIdentifier.is_primary.is_(True),
+            )
+        )
+        for record in other_primaries:
+            if record is not existing:
+                record.is_primary = False
     if existing is None:
         session.add(
             PaperIdentifier(
@@ -64,6 +74,22 @@ async def _ensure_identifier(
                 is_primary=primary,
             )
         )
+    elif primary:
+        existing.is_primary = True
+
+
+async def _demote_current_snapshots(
+    session: AsyncSession, source: str, source_record_id: str
+) -> None:
+    current_snapshots = await session.scalars(
+        select(SourceRecordSnapshot).where(
+            SourceRecordSnapshot.source == source,
+            SourceRecordSnapshot.source_record_id == source_record_id,
+            SourceRecordSnapshot.is_current.is_(True),
+        )
+    )
+    for current in current_snapshots:
+        current.is_current = False
 
 
 async def ingest_source_paper(
@@ -140,6 +166,9 @@ async def ingest_source_paper(
         )
     )
     if snapshot is None:
+        await _demote_current_snapshots(
+            session, source_paper.source, source_paper.source_record_id
+        )
         session.add(
             SourceRecordSnapshot(
                 source=source_paper.source,
@@ -150,6 +179,11 @@ async def ingest_source_paper(
                 is_current=True,
             )
         )
+    elif not snapshot.is_current:
+        await _demote_current_snapshots(
+            session, source_paper.source, source_paper.source_record_id
+        )
+        snapshot.is_current = True
 
     version_label = source_paper.source_record_id
     version = await session.scalar(
