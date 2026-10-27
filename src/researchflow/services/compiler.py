@@ -77,7 +77,11 @@ def compile_plan(draft: PlanDraft, allowed_sources: set[str]) -> PlanValidation:
     for source in sources:
         if source not in query_sources:
             errors.append(f"missing query for source: {source}")
+    seen_query_sources: set[str] = set()
     for query in draft.source_queries:
+        if query.source in seen_query_sources:
+            errors.append(f"at most one query per source: duplicate {query.source}")
+        seen_query_sources.add(query.source)
         if query.source not in sources:
             errors.append(f"query source not declared in sources: {query.source}")
         if _contains_url(query.query):

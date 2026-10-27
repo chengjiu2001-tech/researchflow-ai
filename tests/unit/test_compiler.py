@@ -103,6 +103,23 @@ def test_query_with_punctuation_is_still_valid():
     assert validation.errors == []
 
 
+def test_duplicate_source_queries_are_rejected():
+    draft = valid_draft().model_copy(
+        update={
+            "source_queries": [
+                SourceQuery(source="openalex", query="agent memory"),
+                SourceQuery(source="openalex", query="agent memory OR recall"),
+                SourceQuery(source="arxiv", query="all:agent memory"),
+            ]
+        }
+    )
+    validation = compile_plan(draft, {"openalex", "arxiv"})
+    assert validation.valid is False
+    assert any(
+        "at most one query per source" in error for error in validation.errors
+    )
+
+
 def test_duplicate_field_keys_are_rejected():
     draft = valid_draft().model_copy(
         update={

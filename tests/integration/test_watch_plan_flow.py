@@ -15,11 +15,24 @@ from researchflow.enums import PlanStatus, WatchStatus
 from researchflow.jobs import run_available_once
 from researchflow.llm.gateway import DeepSeekGateway, LLMResult, LLMUsage
 from researchflow.main import create_app
-from researchflow.models import Job, PlanVersion, SchemaVersion, Watch
+from researchflow.models import (
+    Job,
+    Paper,
+    PlanVersion,
+    Run,
+    SchemaVersion,
+    Watch,
+    WatchPaper,
+)
 from researchflow.runtime import Services, build_services
 from researchflow.services.compiler import FieldSpec, PlanDraft, PlanTimeRange, SourceQuery
 from researchflow.services.pilot import PilotError, run_pilot
-from researchflow.services.plans import ApprovalError, activate_plan
+from researchflow.services.plans import (
+    ApprovalError,
+    activate_plan,
+    create_plan_request,
+    edit_plan,
+)
 from researchflow.services.worker_handlers import build_handlers
 
 
@@ -54,6 +67,25 @@ class NeverCalledGateway:
         raise AssertionError("gateway must not be called")
 
 
+def source_paper(index: int) -> SourcePaper:
+    return SourcePaper(
+        source="openalex",
+        source_record_id=f"W{index}",
+        title=f"Memory for agents {index}",
+        abstract="We test memory.",
+        publication_date=date(2025, 1, 1),
+        authors=["A"],
+        doi=f"10.1000/{index}",
+        arxiv_id=None,
+        url=f"https://example.org/{index}",
+        license="cc-by",
+        oa_status="gold",
+        venue=None,
+        source_updated_at=datetime(2025, 1, 1, tzinfo=UTC),
+        raw={"id": f"W{index}"},
+    )
+
+
 class FakeConnector:
     name = "openalex"
     capabilities = ConnectorCapabilities(True, True, 100)
@@ -63,27 +95,55 @@ class FakeConnector:
 
     async def search(self, spec):
         self.calls += 1
+        return SearchPage(papers=[source_paper(1)], next_cursor=None)
+
+
+class EmptyConnector:
+    name = "openalex"
+    capabilities = ConnectorCapabilities(True, True, 100)
+
+    def __init__(self):
+        self.calls = 0
+
+    async def search(self, spec):
+        self.calls += 1
+        return SearchPage(papers=[], next_cursor=None)
+
+
+class OverReturningConnector:
+    name = "openalex"
+    capabilities = ConnectorCapabilities(True, True, 100)
+
+    def __init__(self, count: int = 30):
+        self.calls = 0
+        self.count = count
+
+    async def search(self, spec):
+        self.calls += 1
+        # A connector that ignores page_size must not grow the pilot.
         return SearchPage(
-            papers=[
-                SourcePaper(
-                    source=self.name,
-                    source_record_id="W1",
-                    title="Memory for agents",
-                    abstract="We test memory.",
-                    publication_date=date(2025, 1, 1),
-                    authors=["A"],
-                    doi="10.1000/one",
-                    arxiv_id=None,
-                    url="https://example.org/1",
-                    license="cc-by",
-                    oa_status="gold",
-                    venue=None,
-                    source_updated_at=datetime(2025, 1, 1, tzinfo=UTC),
-                    raw={"id": "W1"},
-                )
-            ],
+            papers=[source_paper(index) for index in range(self.count)],
             next_cursor=None,
         )
+
+
+class ArchivingConnector:
+    name = "openalex"
+    capabilities = ConnectorCapabilities(True, True, 100)
+
+    def __init__(self, session_factory, watch_id):
+        self.session_factory = session_factory
+        self.watch_id = watch_id
+        self.calls = 0
+
+    async def search(self, spec):
+        self.calls += 1
+        async with self.session_factory() as session:
+            watch = await session.get(Watch, self.watch_id)
+            assert watch is not None
+            watch.status = WatchStatus.ARCHIVED.value
+            await session.commit()
+        return SearchPage(papers=[source_paper(1)], next_cursor=None)
 
 
 def plan_draft() -> PlanDraft:
@@ -149,12 +209,13 @@ async def make_plan(
     status: str = PlanStatus.VALIDATED.value,
     validation: dict | None = None,
     pilot: dict | None = None,
+    plan_json: dict | None = None,
 ) -> PlanVersion:
     plan = PlanVersion(
         watch_id=watch.id,
         version=version,
         status=status,
-        plan_json=draft_body(),
+        plan_json=plan_json if plan_json is not None else draft_body(),
         validation_json=(
             validation
             if validation is not None
@@ -468,8 +529,10 @@ async def test_reapproval_supersedes_previous_plan_and_schema(db_session):
 @pytest.mark.asyncio
 async def test_approve_requires_validated_plan_and_successful_pilot(db_session):
     no_pilot_watch = await make_watch(db_session)
+    no_pilot_watch_id = no_pilot_watch.id
     await make_plan(db_session, no_pilot_watch)
     invalid_watch = await make_watch(db_session, sources=["openalex"])
+    invalid_watch_id = invalid_watch.id
     await make_plan(
         db_session,
         invalid_watch,
@@ -486,10 +549,10 @@ async def test_approve_requires_validated_plan_and_successful_pilot(db_session):
 
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         missing_pilot = await client.post(
-            f"/api/v1/watches/{no_pilot_watch.id}/plans/1/approve", json={}
+            f"/api/v1/watches/{no_pilot_watch_id}/plans/1/approve", json={}
         )
         not_validated = await client.post(
-            f"/api/v1/watches/{invalid_watch.id}/plans/1/approve", json={}
+            f"/api/v1/watches/{invalid_watch_id}/plans/1/approve", json={}
         )
 
     assert missing_pilot.status_code == 409
@@ -498,3 +561,427 @@ async def test_approve_requires_validated_plan_and_successful_pilot(db_session):
     assert not_validated.json()["code"] == "PLAN_NOT_VALIDATED"
     schema_count = await db_session.scalar(select(func.count()).select_from(SchemaVersion))
     assert schema_count == 0
+
+
+@pytest.mark.asyncio
+async def test_pilot_rejects_active_and_stale_plans_without_calls_or_mutation(
+    db_session, db_factory
+):
+    active_watch = await make_watch(db_session, status=WatchStatus.ACTIVE.value)
+    active_plan = await make_plan(
+        db_session, active_watch, status=PlanStatus.ACTIVE.value
+    )
+    stale_watch = await make_watch(db_session)
+    stale_plan = await make_plan(db_session, stale_watch, version=1)
+    await make_plan(db_session, stale_watch, version=2, status=PlanStatus.DRAFT.value)
+
+    connector = FakeConnector()
+    async with db_factory() as session:
+        with pytest.raises(PilotError) as exc:
+            await run_pilot(session, active_plan.id, {"openalex": connector})
+        assert exc.value.code == "PLAN_NOT_VALIDATED"
+    async with db_factory() as session:
+        with pytest.raises(PilotError) as exc:
+            await run_pilot(session, stale_plan.id, {"openalex": connector})
+        assert exc.value.code == "PLAN_VERSION_STALE"
+
+    assert connector.calls == 0
+    async with db_factory() as session:
+        stored_active = await session.get(PlanVersion, active_plan.id)
+        stored_stale = await session.get(PlanVersion, stale_plan.id)
+        stored_watch = await session.get(Watch, stale_watch.id)
+        assert stored_active is not None
+        assert stored_active.pilot_json == {}
+        assert stored_active.status == PlanStatus.ACTIVE.value
+        assert stored_stale is not None
+        assert stored_stale.pilot_json == {}
+        assert stored_stale.status == PlanStatus.VALIDATED.value
+        assert stored_watch is not None
+        assert stored_watch.status == WatchStatus.DRAFT.value
+
+
+@pytest.mark.asyncio
+async def test_api_pilot_rejects_active_stale_and_completed_plans(db_session):
+    active_watch = await make_watch(db_session, status=WatchStatus.ACTIVE.value)
+    await make_plan(db_session, active_watch, status=PlanStatus.ACTIVE.value)
+    stale_watch = await make_watch(db_session)
+    await make_plan(db_session, stale_watch, version=1)
+    await make_plan(db_session, stale_watch, version=2, status=PlanStatus.DRAFT.value)
+    completed_watch = await make_watch(db_session)
+    await make_plan(db_session, completed_watch, pilot={"success": True})
+
+    services = make_services(
+        ScriptedGateway(plan_draft()), {"openalex": FakeConnector()}
+    )
+    app = make_app(services, db_session)
+    transport = ASGITransport(app=app)
+
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        active = await client.post(
+            f"/api/v1/watches/{active_watch.id}/plans/1/pilot"
+        )
+        stale = await client.post(
+            f"/api/v1/watches/{stale_watch.id}/plans/1/pilot"
+        )
+        completed = await client.post(
+            f"/api/v1/watches/{completed_watch.id}/plans/1/pilot"
+        )
+
+    assert active.status_code == 409
+    assert active.json()["code"] == "PLAN_NOT_VALIDATED"
+    assert stale.status_code == 409
+    assert stale.json()["code"] == "PLAN_VERSION_STALE"
+    assert completed.status_code == 409
+    assert completed.json()["code"] == "PILOT_ALREADY_COMPLETED"
+    pilot_jobs = await db_session.scalar(
+        select(func.count()).select_from(Job).where(Job.kind == "pilot_plan")
+    )
+    assert pilot_jobs == 0
+
+
+@pytest.mark.asyncio
+async def test_successful_pilot_writes_no_official_data(db_session, db_factory):
+    watch = await make_watch(db_session)
+    plan = await make_plan(db_session, watch)
+
+    async def official_counts(session):
+        return (
+            await session.scalar(select(func.count()).select_from(Paper)),
+            await session.scalar(select(func.count()).select_from(WatchPaper)),
+            await session.scalar(select(func.count()).select_from(Run)),
+        )
+
+    async with db_factory() as session:
+        before = await official_counts(session)
+    async with db_factory() as session:
+        result = await run_pilot(session, plan.id, {"openalex": FakeConnector()})
+        assert result.pilot_json["success"] is True
+        assert result.pilot_json["unique_candidates"] == 1
+    async with db_factory() as session:
+        after = await official_counts(session)
+        stored_watch = await session.get(Watch, watch.id)
+        assert after == before
+        assert after == (0, 0, 0)
+        assert stored_watch is not None
+        assert stored_watch.status == WatchStatus.PILOT_READY.value
+
+
+@pytest.mark.asyncio
+async def test_zero_result_pilot_keeps_watch_draft_and_blocks_approval(
+    db_session, db_factory
+):
+    watch = await make_watch(db_session)
+    watch_id = watch.id
+    plan = await make_plan(db_session, watch)
+    connector = EmptyConnector()
+
+    async with db_factory() as session:
+        result = await run_pilot(session, plan.id, {"openalex": connector})
+        assert result.pilot_json["success"] is False
+        assert result.pilot_json["unique_candidates"] == 0
+
+    async with db_factory() as session:
+        stored_watch = await session.get(Watch, watch_id)
+        assert stored_watch is not None
+        assert stored_watch.status == WatchStatus.DRAFT.value
+
+    db_session.expire_all()
+    services = make_services(
+        ScriptedGateway(plan_draft()), {"openalex": EmptyConnector()}
+    )
+    app = make_app(services, db_session)
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        approved = await client.post(
+            f"/api/v1/watches/{watch_id}/plans/1/approve", json={}
+        )
+
+    assert approved.status_code == 409
+    assert approved.json()["code"] == "PILOT_REQUIRED"
+    schema_count = await db_session.scalar(
+        select(func.count()).select_from(SchemaVersion)
+    )
+    assert schema_count == 0
+
+
+@pytest.mark.asyncio
+async def test_repeated_pilot_is_a_noop_after_success(db_session, db_factory):
+    watch = await make_watch(db_session)
+    plan = await make_plan(db_session, watch)
+    async with db_factory() as session:
+        first = await run_pilot(session, plan.id, {"openalex": FakeConnector()})
+        assert first.pilot_json["success"] is True
+        original_pilot = dict(first.pilot_json)
+
+    empty = EmptyConnector()
+    async with db_factory() as session:
+        repeated = await run_pilot(session, plan.id, {"openalex": empty})
+        assert repeated.pilot_json == original_pilot
+
+    assert empty.calls == 0
+    async with db_factory() as session:
+        stored_plan = await session.get(PlanVersion, plan.id)
+        stored_watch = await session.get(Watch, watch.id)
+        assert stored_plan is not None
+        assert stored_plan.pilot_json == original_pilot
+        assert stored_watch is not None
+        assert stored_watch.status == WatchStatus.PILOT_READY.value
+
+
+@pytest.mark.asyncio
+async def test_archive_during_pilot_does_not_write_or_revive_watch(
+    db_session, db_factory
+):
+    watch = await make_watch(db_session)
+    plan = await make_plan(db_session, watch)
+    connector = ArchivingConnector(db_factory, watch.id)
+
+    async with db_factory() as session:
+        with pytest.raises(PilotError) as exc:
+            await run_pilot(session, plan.id, {"openalex": connector})
+        assert exc.value.code == "WATCH_ARCHIVED"
+
+    assert connector.calls == 1
+    async with db_factory() as session:
+        stored_plan = await session.get(PlanVersion, plan.id)
+        stored_watch = await session.get(Watch, watch.id)
+        assert stored_plan is not None
+        assert stored_plan.pilot_json == {}
+        assert stored_watch is not None
+        assert stored_watch.status == WatchStatus.ARCHIVED.value
+
+
+@pytest.mark.asyncio
+async def test_archive_during_approval_creates_no_schema(db_session, db_factory):
+    watch = await make_watch(db_session)
+    plan = await make_plan(db_session, watch, pilot={"success": True})
+
+    async with db_factory() as session:
+        stale_watch = await session.get(Watch, watch.id)
+        stale_plan = await session.get(PlanVersion, plan.id)
+        assert stale_watch is not None
+        assert stale_plan is not None
+        async with db_factory() as other:
+            archived = await other.get(Watch, watch.id)
+            assert archived is not None
+            archived.status = WatchStatus.ARCHIVED.value
+            await other.commit()
+        with pytest.raises(ApprovalError) as exc:
+            await activate_plan(session, stale_watch, stale_plan)
+        assert exc.value.code == "WATCH_ARCHIVED"
+
+    async with db_factory() as session:
+        stored_watch = await session.get(Watch, watch.id)
+        stored_plan = await session.get(PlanVersion, plan.id)
+        schema_count = await session.scalar(
+            select(func.count()).select_from(SchemaVersion)
+        )
+        assert schema_count == 0
+        assert stored_watch is not None
+        assert stored_watch.status == WatchStatus.ARCHIVED.value
+        assert stored_watch.active_plan_version_id is None
+        assert stored_watch.active_schema_version_id is None
+        assert stored_plan is not None
+        assert stored_plan.status == PlanStatus.VALIDATED.value
+        assert stored_plan.approved_at is None
+
+
+@pytest.mark.asyncio
+async def test_duplicate_api_pilot_requests_reuse_pending_job(db_session):
+    watch = await make_watch(db_session)
+    await make_plan(db_session, watch)
+    services = make_services(
+        ScriptedGateway(plan_draft()), {"openalex": FakeConnector()}
+    )
+    app = make_app(services, db_session)
+    transport = ASGITransport(app=app)
+
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        first = await client.post(f"/api/v1/watches/{watch.id}/plans/1/pilot")
+        second = await client.post(f"/api/v1/watches/{watch.id}/plans/1/pilot")
+
+    assert first.status_code == 202
+    assert second.status_code == 202
+    assert first.json()["job_id"] == second.json()["job_id"]
+    pilot_jobs = await db_session.scalar(
+        select(func.count()).select_from(Job).where(Job.kind == "pilot_plan")
+    )
+    assert pilot_jobs == 1
+
+
+@pytest.mark.asyncio
+async def test_impact_preview_required_maps_to_409(db_session, monkeypatch):
+    watch = await make_watch(db_session)
+    await make_plan(db_session, watch, pilot={"success": True})
+
+    async def fake_activate(session, watch, plan):
+        raise ApprovalError("IMPACT_PREVIEW_REQUIRED")
+
+    monkeypatch.setattr("researchflow.api.plans.activate_plan", fake_activate)
+    services = make_services(
+        ScriptedGateway(plan_draft()), {"openalex": FakeConnector()}
+    )
+    app = make_app(services, db_session)
+    transport = ASGITransport(app=app)
+
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post(
+            f"/api/v1/watches/{watch.id}/plans/1/approve", json={}
+        )
+
+    assert response.status_code == 409
+    assert response.json()["code"] == "IMPACT_PREVIEW_REQUIRED"
+    schema_count = await db_session.scalar(
+        select(func.count()).select_from(SchemaVersion)
+    )
+    assert schema_count == 0
+
+
+@pytest.mark.asyncio
+async def test_missing_watch_or_plan_returns_404(db_session):
+    watch = await make_watch(db_session)
+    unknown = uuid.uuid4()
+    services = make_services(
+        ScriptedGateway(plan_draft()), {"openalex": FakeConnector()}
+    )
+    app = make_app(services, db_session)
+    transport = ASGITransport(app=app)
+
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        missing_watch = [
+            await client.get(f"/api/v1/watches/{unknown}/plans/1"),
+            await client.patch(
+                f"/api/v1/watches/{unknown}/plans/1", json=draft_body()
+            ),
+            await client.post(f"/api/v1/watches/{unknown}/plans/1/pilot"),
+            await client.post(
+                f"/api/v1/watches/{unknown}/plans/1/approve", json={}
+            ),
+        ]
+        missing_plan = [
+            await client.get(f"/api/v1/watches/{watch.id}/plans/99"),
+            await client.patch(
+                f"/api/v1/watches/{watch.id}/plans/99", json=draft_body()
+            ),
+            await client.post(f"/api/v1/watches/{watch.id}/plans/99/pilot"),
+            await client.post(
+                f"/api/v1/watches/{watch.id}/plans/99/approve", json={}
+            ),
+        ]
+
+    assert [response.status_code for response in missing_watch] == [404, 404, 404, 404]
+    assert [response.status_code for response in missing_plan] == [404, 404, 404, 404]
+    job_count = await db_session.scalar(select(func.count()).select_from(Job))
+    assert job_count == 0
+
+
+@pytest.mark.asyncio
+async def test_plan_replacement_demotes_pilot_ready_watch(db_session, db_factory):
+    watch = await make_watch(db_session)
+    plan = await make_plan(db_session, watch)
+    async with db_factory() as session:
+        await run_pilot(session, plan.id, {"openalex": FakeConnector()})
+
+    await db_session.refresh(watch)
+    assert watch.status == WatchStatus.PILOT_READY.value
+
+    new_plan = await create_plan_request(db_session, watch.id)
+
+    await db_session.refresh(watch)
+    await db_session.refresh(plan)
+    assert watch.status == WatchStatus.DRAFT.value
+    assert new_plan.version == 2
+    assert plan.status == PlanStatus.SUPERSEDED.value
+
+
+@pytest.mark.asyncio
+async def test_edit_demotes_pilot_ready_watch(db_session):
+    watch = await make_watch(db_session)
+    await make_plan(db_session, watch, pilot={"success": True})
+    watch.status = WatchStatus.PILOT_READY.value
+    await db_session.commit()
+
+    new_plan = await edit_plan(db_session, watch.id, 1, plan_draft())
+
+    await db_session.refresh(watch)
+    assert watch.status == WatchStatus.DRAFT.value
+    assert new_plan.version == 2
+    assert new_plan.pilot_json == {}
+
+
+@pytest.mark.asyncio
+async def test_plan_replacement_and_edit_preserve_active_watch(db_session):
+    watch = await make_watch(db_session, status=WatchStatus.ACTIVE.value)
+    await make_plan(db_session, watch, pilot={"success": True})
+
+    new_plan = await create_plan_request(db_session, watch.id)
+    await db_session.refresh(watch)
+    assert watch.status == WatchStatus.ACTIVE.value
+    assert new_plan.version == 2
+
+    edited = await edit_plan(db_session, watch.id, new_plan.version, plan_draft())
+    await db_session.refresh(watch)
+    assert watch.status == WatchStatus.ACTIVE.value
+    assert edited.version == 3
+
+
+@pytest.mark.asyncio
+async def test_approval_preserves_paused_watch(db_session):
+    watch = await make_watch(db_session, status=WatchStatus.PAUSED.value)
+    plan = await make_plan(db_session, watch, pilot={"success": True})
+
+    schema = await activate_plan(db_session, watch, plan)
+
+    await db_session.refresh(watch)
+    await db_session.refresh(plan)
+    assert schema.version == 1
+    assert schema.status == "ACTIVE"
+    assert watch.status == WatchStatus.PAUSED.value
+    assert watch.active_plan_version_id == plan.id
+    assert watch.active_schema_version_id == schema.id
+    assert plan.status == PlanStatus.ACTIVE.value
+
+
+@pytest.mark.asyncio
+async def test_pilot_caps_over_returning_connector_to_one_page(db_session, db_factory):
+    watch = await make_watch(db_session)
+    plan = await make_plan(db_session, watch)
+    connector = OverReturningConnector(count=30)
+
+    async with db_factory() as session:
+        result = await run_pilot(session, plan.id, {"openalex": connector})
+
+    assert connector.calls == 1
+    assert result.pilot_json["unique_candidates"] == 25
+    assert result.pilot_json["sources"]["openalex"] == {
+        "status": "SUCCEEDED",
+        "records": 25,
+    }
+    assert len(result.pilot_json["samples"]) == 20
+    assert result.pilot_json["estimated_screening_calls"] == 3
+
+
+@pytest.mark.asyncio
+async def test_pilot_rejects_stored_plan_with_duplicate_source_queries(
+    db_session, db_factory
+):
+    stored_plan = draft_body()
+    stored_plan["source_queries"] = [
+        SourceQuery(source="openalex", query="agent memory").model_dump(),
+        SourceQuery(source="openalex", query="agent memory OR recall").model_dump(),
+    ]
+    watch = await make_watch(db_session)
+    plan = await make_plan(db_session, watch, plan_json=stored_plan)
+    connector = FakeConnector()
+
+    async with db_factory() as session:
+        with pytest.raises(PilotError) as exc:
+            await run_pilot(session, plan.id, {"openalex": connector})
+        assert exc.value.code == "PLAN_INVALID"
+
+    assert connector.calls == 0
+    async with db_factory() as session:
+        stored = await session.get(PlanVersion, plan.id)
+        assert stored is not None
+        assert stored.pilot_json == {}
+        assert stored.status == PlanStatus.VALIDATED.value

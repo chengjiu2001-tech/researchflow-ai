@@ -4,13 +4,15 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from researchflow.db import get_session
-from researchflow.enums import WatchStatus
+from researchflow.enums import JobStatus, WatchStatus
 from researchflow.jobs import enqueue_job
-from researchflow.models import PlanVersion, Watch
+from researchflow.models import Job, PlanVersion, Watch
 from researchflow.services.compiler import PlanDraft
+from researchflow.services.pilot import PilotError, validate_pilot_request
 from researchflow.services.plans import (
     ApprovalError,
     PlanError,
@@ -34,7 +36,7 @@ def _error(code: str, status_code: int) -> JSONResponse:
     return JSONResponse(status_code=status_code, content={"code": code})
 
 
-def _plan_error(exc: PlanError | ApprovalError) -> JSONResponse:
+def _plan_error(exc: PlanError | ApprovalError | PilotError) -> JSONResponse:
     return _error(exc.code, 404 if exc.code in MISSING_CODES else 409)
 
 
@@ -92,10 +94,28 @@ async def request_pilot(watch_id: uuid.UUID, version: int, session: SessionDep):
     watch = await session.get(Watch, watch_id)
     if watch is None:
         return _error("WATCH_NOT_FOUND", 404)
-    if watch.status == WatchStatus.ARCHIVED.value:
-        return _error("WATCH_ARCHIVED", 409)
-    if not (plan.validation_json or {}).get("valid"):
-        return _error("PLAN_NOT_VALIDATED", 409)
+    try:
+        await validate_pilot_request(session, plan, watch)
+    except PilotError as exc:
+        return _plan_error(exc)
+    if (plan.pilot_json or {}).get("success"):
+        return _error("PILOT_ALREADY_COMPLETED", 409)
+
+    # Sequential duplicate guard: reuse an already queued/running pilot for
+    # this plan version. Concurrent double-clicks may still race, but the
+    # worker's no-op guard prevents a later run from replacing the evidence.
+    existing_job = await session.scalar(
+        select(Job)
+        .where(
+            Job.kind == "pilot_plan",
+            Job.status.in_([JobStatus.PENDING.value, JobStatus.RUNNING.value]),
+            Job.payload["plan_version_id"].astext == str(plan.id),
+        )
+        .order_by(Job.created_at.desc())
+        .limit(1)
+    )
+    if existing_job is not None:
+        return {"plan_version": plan.version, "job_id": str(existing_job.id)}
     job = await enqueue_job(session, "pilot_plan", {"plan_version_id": str(plan.id)})
     return {"plan_version": plan.version, "job_id": str(job.id)}
 

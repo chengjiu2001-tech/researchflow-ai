@@ -10,11 +10,13 @@ PLAN_SYSTEM = (
     "只使用 OpenAlex 和 arXiv；查询必须是纯检索表达式，不得包含 URL、SQL 或工具调用。\n"
     "arXiv 查询必须包含 all:、ti: 或 abs: 等字段前缀；"
     "OpenAlex 查询使用 OpenAlex 搜索语法，不要写 arXiv 字段前缀。\n"
+    "每个允许来源必须且只能有一条 source_queries 查询；不要为同一来源输出多条查询，"
+    "也不要遗漏任何来源。\n"
     "字段必须能从摘要优先抽取；如果字段需要全文，source_scope 写 FULL_TEXT。\n"
     "输出必须是 JSON，严格符合用户提供的 Schema。不要编造论文、数量或来源。\n"
 )
 
-PLAN_PROMPT_VERSION = "plan.v1"
+PLAN_PROMPT_VERSION = "plan.v2"
 
 
 @dataclass(frozen=True)

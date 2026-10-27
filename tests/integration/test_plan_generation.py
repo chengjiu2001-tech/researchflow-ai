@@ -5,7 +5,7 @@ from sqlalchemy import select
 
 from researchflow.enums import PlanStatus, WatchStatus
 from researchflow.llm.gateway import LLMResult, LLMUsage
-from researchflow.llm.plan_agent import PLAN_PROMPT_VERSION
+from researchflow.llm.plan_agent import PLAN_PROMPT_VERSION, PLAN_SYSTEM
 from researchflow.models import ModelCall, PlanVersion, Watch
 from researchflow.services.compiler import (
     FieldSpec,
@@ -81,6 +81,11 @@ async def open_plan_heads(db_session, watch_id) -> list[PlanVersion]:
             )
         )
     )
+
+
+def test_plan_prompt_requires_one_query_per_source():
+    assert PLAN_PROMPT_VERSION == "plan.v2"
+    assert "每个允许来源必须且只能有一条" in PLAN_SYSTEM
 
 
 @pytest.mark.asyncio

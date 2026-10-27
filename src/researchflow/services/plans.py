@@ -29,7 +29,7 @@ async def _get_writable_watch(session: AsyncSession, watch_id: uuid.UUID) -> Wat
 
 
 async def create_plan_request(session: AsyncSession, watch_id: uuid.UUID) -> PlanVersion:
-    await _get_writable_watch(session, watch_id)
+    watch = await _get_writable_watch(session, watch_id)
 
     existing = await session.scalars(
         select(PlanVersion).where(
@@ -39,6 +39,9 @@ async def create_plan_request(session: AsyncSession, watch_id: uuid.UUID) -> Pla
     )
     for old in existing:
         old.status = PlanStatus.SUPERSEDED.value
+    if watch.status == WatchStatus.PILOT_READY.value:
+        # The new head has no pilot; a piloted watch is no longer ready.
+        watch.status = WatchStatus.DRAFT.value
 
     version = (
         await session.scalar(
@@ -181,6 +184,9 @@ async def edit_plan(
     )
     for other in others:
         other.status = PlanStatus.SUPERSEDED.value
+    if watch.status == WatchStatus.PILOT_READY.value:
+        # The replacement head has no pilot; an ACTIVE watch is not demoted.
+        watch.status = WatchStatus.DRAFT.value
     new_plan = PlanVersion(
         watch_id=watch_id,
         version=latest + 1,
@@ -209,27 +215,58 @@ async def activate_plan(
     watch: Watch,
     plan: PlanVersion,
 ) -> SchemaVersion:
+    # Ignore the caller's possibly stale Watch/Plan objects for all decisions.
+    # Lock both rows (watch first, then plan, matching the pilot lock order) and
+    # hold them through commit so a concurrent archive cannot be overwritten.
+    watch_id = watch.id
+    plan_id = plan.id
+    locked_watch = await session.scalar(
+        select(Watch)
+        .where(Watch.id == watch_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if locked_watch is None:
+        await session.rollback()
+        raise ApprovalError("WATCH_NOT_FOUND")
+    locked_plan = await session.scalar(
+        select(PlanVersion)
+        .where(PlanVersion.id == plan_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if locked_plan is None or locked_plan.watch_id != locked_watch.id:
+        await session.rollback()
+        raise ApprovalError("PLAN_NOT_FOUND")
+
     # Check lifecycle state before any validation or mutation so an archived
     # watch can never activate a plan, even from a stale in-flight request.
-    if watch.status == WatchStatus.ARCHIVED.value:
+    if locked_watch.status == WatchStatus.ARCHIVED.value:
+        await session.rollback()
         raise ApprovalError("WATCH_ARCHIVED")
-    if plan.status != PlanStatus.VALIDATED.value:
+    if locked_plan.status != PlanStatus.VALIDATED.value:
+        await session.rollback()
         raise ApprovalError("PLAN_NOT_VALIDATED")
-    if not (plan.validation_json or {}).get("valid"):
+    if not (locked_plan.validation_json or {}).get("valid"):
+        await session.rollback()
         raise ApprovalError("PLAN_NOT_VALIDATED")
-    if not (plan.pilot_json or {}).get("success"):
+    if not (locked_plan.pilot_json or {}).get("success"):
+        await session.rollback()
         raise ApprovalError("PILOT_REQUIRED")
-    if watch.current_dataset_version_id is not None:
+    if locked_watch.current_dataset_version_id is not None:
         # Phase 2 will implement impact-preview and apply_mode.
+        await session.rollback()
         raise ApprovalError("IMPACT_PREVIEW_REQUIRED")
 
-    if watch.active_plan_version_id:
-        previous_plan = await session.get(PlanVersion, watch.active_plan_version_id)
+    if locked_watch.active_plan_version_id:
+        previous_plan = await session.get(
+            PlanVersion, locked_watch.active_plan_version_id
+        )
         if previous_plan is not None:
             previous_plan.status = PlanStatus.SUPERSEDED.value
-    if watch.active_schema_version_id:
+    if locked_watch.active_schema_version_id:
         previous_schema = await session.get(
-            SchemaVersion, watch.active_schema_version_id
+            SchemaVersion, locked_watch.active_schema_version_id
         )
         if previous_schema is not None:
             previous_schema.status = SchemaStatus.SUPERSEDED.value
@@ -238,24 +275,29 @@ async def activate_plan(
     next_schema_version = (
         await session.scalar(
             select(func.coalesce(func.max(SchemaVersion.version), 0)).where(
-                SchemaVersion.watch_id == watch.id
+                SchemaVersion.watch_id == locked_watch.id
             )
         )
         or 0
     ) + 1
     schema = SchemaVersion(
-        watch_id=watch.id,
+        watch_id=locked_watch.id,
         version=next_schema_version,
-        fields_json=plan.plan_json.get("field_schema", []),
+        fields_json=locked_plan.plan_json.get("field_schema", []),
         status=SchemaStatus.ACTIVE.value,
         activated_at=utcnow(),
     )
     session.add(schema)
     await session.flush()
-    plan.status = PlanStatus.ACTIVE.value
-    plan.approved_at = utcnow()
-    watch.active_plan_version_id = plan.id
-    watch.active_schema_version_id = schema.id
-    watch.status = WatchStatus.ACTIVE.value
+    locked_plan.status = PlanStatus.ACTIVE.value
+    locked_plan.approved_at = utcnow()
+    locked_watch.active_plan_version_id = locked_plan.id
+    locked_watch.active_schema_version_id = schema.id
+    # Approval is not a resume: preserve PAUSED. ARCHIVED was rejected above.
+    if locked_watch.status in (
+        WatchStatus.DRAFT.value,
+        WatchStatus.PILOT_READY.value,
+    ):
+        locked_watch.status = WatchStatus.ACTIVE.value
     await session.commit()
     return schema
