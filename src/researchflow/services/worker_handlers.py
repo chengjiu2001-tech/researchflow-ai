@@ -7,6 +7,7 @@ from researchflow.models import Job
 from researchflow.runtime import Services
 from researchflow.services.pilot import run_pilot
 from researchflow.services.plans import generate_plan_for_version
+from researchflow.services.runs import BaselineRunner, mark_run_failed
 
 
 def build_handlers(services: Services) -> dict[str, Handler]:
@@ -23,7 +24,16 @@ def build_handlers(services: Services) -> dict[str, Handler]:
         plan_id = uuid.UUID(job.payload["plan_version_id"])
         await run_pilot(session, plan_id, services.connectors)
 
+    async def execute_baseline(session: AsyncSession, job: Job) -> None:
+        run_id = uuid.UUID(job.payload["run_id"])
+        try:
+            await BaselineRunner(services).run(session, run_id)
+        except Exception as exc:
+            await mark_run_failed(session, run_id, f"{type(exc).__name__}: {exc}")
+            raise
+
     return {
         "generate_plan": generate_plan,
         "pilot_plan": pilot_plan,
+        "execute_baseline": execute_baseline,
     }
