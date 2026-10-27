@@ -10,9 +10,17 @@ from sqlalchemy import delete, func, select
 from researchflow.config import Settings
 from researchflow.connectors.base import ConnectorCapabilities, SearchPage, SourcePaper
 from researchflow.db import get_session
-from researchflow.enums import JobStatus, RunStatus, StageStatus, WatchStatus
+from researchflow.enums import (
+    JobStatus,
+    PlanStatus,
+    RunStatus,
+    SchemaStatus,
+    SourceRunStatus,
+    StageStatus,
+    WatchStatus,
+)
 from researchflow.jobs import run_available_once
-from researchflow.llm.gateway import LLMResult, LLMUsage
+from researchflow.llm.gateway import LLMResult, LLMUsage, LLMValidationError
 from researchflow.llm.screen_agent import ScreeningBatchResult, ScreeningDecisionItem
 from researchflow.main import create_app
 from researchflow.models import (
@@ -31,6 +39,7 @@ from researchflow.models import (
 )
 from researchflow.runtime import Services
 from researchflow.services.compiler import FieldSpec, PlanDraft, PlanTimeRange, SourceQuery
+from researchflow.services.ingest import ingest_source_paper
 from researchflow.services.runs import (
     BaselineRunner,
     RunError,
@@ -51,6 +60,31 @@ class SessionOverride:
         yield self.session
 
 
+def memory_paper(
+    source_record_id: str = "W1",
+    *,
+    title: str = "Memory for agents",
+    doi: str = "10.1000/one",
+    url: str = "https://example.org/1",
+) -> SourcePaper:
+    return SourcePaper(
+        source="openalex",
+        source_record_id=source_record_id,
+        title=title,
+        abstract="We test a memory module for agents.",
+        publication_date=date(2025, 1, 1),
+        authors=["Ada"],
+        doi=doi,
+        arxiv_id=None,
+        url=url,
+        license="cc-by",
+        oa_status="gold",
+        venue=None,
+        source_updated_at=datetime(2025, 1, 1, tzinfo=UTC),
+        raw={"id": source_record_id},
+    )
+
+
 class FakeConnector:
     name = "openalex"
     capabilities = ConnectorCapabilities(True, True, 25)
@@ -60,27 +94,30 @@ class FakeConnector:
 
     async def search(self, spec):
         self.calls += 1
+        return SearchPage(papers=[memory_paper()], next_cursor=None)
+
+
+class TwoPaperConnector(FakeConnector):
+    async def search(self, spec):
+        self.calls += 1
         return SearchPage(
             papers=[
-                SourcePaper(
-                    source="openalex",
-                    source_record_id="W1",
-                    title="Memory for agents",
-                    abstract="We test a memory module for agents.",
-                    publication_date=date(2025, 1, 1),
-                    authors=["Ada"],
-                    doi="10.1000/one",
-                    arxiv_id=None,
-                    url="https://example.org/1",
-                    license="cc-by",
-                    oa_status="gold",
-                    venue=None,
-                    source_updated_at=datetime(2025, 1, 1, tzinfo=UTC),
-                    raw={"id": "W1"},
-                )
+                memory_paper(),
+                memory_paper(
+                    "W2",
+                    title="Agent memory revisited",
+                    doi="10.1000/two",
+                    url="https://example.org/2",
+                ),
             ],
             next_cursor=None,
         )
+
+
+class FailingConnector(FakeConnector):
+    async def search(self, spec):
+        self.calls += 1
+        raise RuntimeError("all sources unavailable")
 
 
 def llm_result(content, *, cost: Decimal = SCREENING_COST, model: str = "deepseek-flash"):
@@ -140,6 +177,15 @@ class DuplicateDecisionGateway(FakeScreenGateway):
         )
 
 
+class SchemaValidationFailureGateway(FakeScreenGateway):
+    async def complete_json(self, **kwargs):
+        self.calls += 1
+        raise LLMValidationError(
+            "response failed schema validation",
+            llm_result(ScreeningBatchResult(decisions=[]), model=kwargs["model"]),
+        )
+
+
 class PreflightFailGateway(FakeScreenGateway):
     """Deletes the WatchPaper in another session after the paid gateway call."""
 
@@ -177,13 +223,19 @@ def plan() -> PlanDraft:
     )
 
 
-def settings() -> Settings:
-    return Settings(_env_file=None, deepseek_api_key="test", screening_batch_size=10)
+def settings(**overrides) -> Settings:
+    values = {
+        "_env_file": None,
+        "deepseek_api_key": "test",
+        "screening_batch_size": 10,
+    }
+    values.update(overrides)
+    return Settings(**values)
 
 
-def make_services(gateway, connector) -> Services:
+def make_services(gateway, connector, **settings_overrides) -> Services:
     return Services(
-        settings=settings(),
+        settings=settings(**settings_overrides),
         gateway=gateway,
         connectors={"openalex": connector},
     )
@@ -307,6 +359,102 @@ async def test_baseline_run_retrieves_and_screens(db_session):
 
 
 @pytest.mark.asyncio
+async def test_baseline_run_preserves_a_human_screening_decision(db_session):
+    watch = await make_active_watch(db_session)
+    seeded = await ingest_source_paper(db_session, watch.id, memory_paper())
+    human = await db_session.scalar(
+        select(WatchPaper).where(
+            WatchPaper.watch_id == watch.id,
+            WatchPaper.paper_id == seeded.paper.id,
+        )
+    )
+    assert human is not None
+    human.inclusion_status = "EXCLUDED"
+    human.decision_source = "HUMAN"
+    human.last_evaluated_plan_version_id = None
+    await db_session.commit()
+
+    services = make_services(FakeScreenGateway(), FakeConnector())
+    run = await create_baseline_run(db_session, watch, budget_limit_usd=Decimal("1"))
+    finished = await BaselineRunner(services).run(db_session, run.id)
+    await db_session.refresh(finished)
+
+    assert finished.status == RunStatus.SCREENING.value
+    assert finished.actual_cost_usd == SCREENING_COST
+
+    await db_session.refresh(human)
+    assert human.inclusion_status == "EXCLUDED"
+    assert human.decision_source == "HUMAN"
+    assert human.last_evaluated_plan_version_id is None
+
+    run_paper = await db_session.scalar(
+        select(RunPaper).where(RunPaper.run_id == run.id)
+    )
+    assert run_paper is not None
+    assert run_paper.screening_status == "INCLUDED"
+
+    decisions = (
+        await db_session.scalars(
+            select(ScreeningDecision).where(ScreeningDecision.run_id == run.id)
+        )
+    ).all()
+    assert len(decisions) == 1
+    assert decisions[0].decision_source == "AUTO"
+    assert decisions[0].decision == "INCLUDE"
+
+    model_calls = (
+        await db_session.scalars(select(ModelCall).where(ModelCall.run_id == run.id))
+    ).all()
+    assert len(model_calls) == 1
+    assert model_calls[0].cost_usd == SCREENING_COST
+
+
+@pytest.mark.asyncio
+async def test_baseline_run_fails_when_every_source_search_fails(db_session):
+    watch = await make_active_watch(db_session)
+    connector = FailingConnector()
+    gateway = FakeScreenGateway()
+    services = make_services(gateway, connector)
+    run = await create_baseline_run(db_session, watch, budget_limit_usd=Decimal("1"))
+
+    finished = await BaselineRunner(services).run(db_session, run.id)
+    await db_session.refresh(finished)
+
+    assert finished.status == RunStatus.FAILED.value
+    assert finished.actual_cost_usd == Decimal("0")
+    assert connector.calls == 1
+    assert gateway.calls == 0
+    assert any(
+        item["code"] == "SOURCE_SEARCH_FAILED" for item in finished.warnings_json
+    )
+    assert not any(
+        item["code"] == "SCREENING_COMPLETE" for item in finished.warnings_json
+    )
+
+    run_sources = (
+        await db_session.scalars(select(RunSource).where(RunSource.run_id == run.id))
+    ).all()
+    assert len(run_sources) == 1
+    assert run_sources[0].status == SourceRunStatus.FAILED.value
+    assert run_sources[0].records_seen == 0
+    assert run_sources[0].records_new == 0
+    assert run_sources[0].coverage_gap_json["error"].startswith("RuntimeError:")
+
+    assert await count(db_session, RunPaper) == 0
+    assert await count(db_session, ScreeningDecision) == 0
+    assert await count(db_session, ModelCall) == 0
+
+    retrieving = await db_session.scalar(
+        select(RunStage).where(
+            RunStage.run_id == run.id, RunStage.stage == "RETRIEVING"
+        )
+    )
+    assert retrieving is not None
+    assert retrieving.status == StageStatus.FAILED.value
+    assert retrieving.attempts == 1
+
+
+@pytest.mark.asyncio
 async def test_baseline_run_stops_when_budget_is_already_exhausted(db_session):
     watch = await make_active_watch(db_session)
     connector = FakeConnector()
@@ -369,6 +517,71 @@ async def test_create_baseline_run_rejects_stale_archived_watch(
         stored_watch = await session.get(Watch, watch_id)
         assert stored_watch is not None
         assert stored_watch.status == WatchStatus.ARCHIVED.value
+        assert await count(session, Run) == 0
+        assert await count(session, Job) == 0
+        assert await count(session, RunStage) == 0
+
+
+@pytest.mark.asyncio
+async def test_create_baseline_run_replays_idempotently_after_watch_is_archived(
+    db_session, db_factory
+):
+    watch = await make_active_watch(db_session)
+    watch_id = watch.id
+    first = await create_baseline_run(
+        db_session, watch, budget_limit_usd=Decimal("1"), idempotency_key="replay-key"
+    )
+
+    async with db_factory() as other:
+        stored_watch = await other.get(Watch, watch_id)
+        assert stored_watch is not None
+        stored_watch.status = WatchStatus.ARCHIVED.value
+        await other.commit()
+
+    replay = await create_baseline_run(
+        db_session, watch, budget_limit_usd=Decimal("1"), idempotency_key="replay-key"
+    )
+
+    assert replay.id == first.id
+    assert await count(db_session, Run) == 1
+    assert await count(db_session, Job) == 1
+    assert await count(db_session, RunStage) == 6
+    assert await count(db_session, RunPaper) == 0
+
+
+@pytest.mark.parametrize(
+    ("target", "expected_code"),
+    [("plan", "PLAN_NOT_APPROVED"), ("schema", "SCHEMA_NOT_ACTIVE")],
+)
+@pytest.mark.asyncio
+async def test_create_baseline_run_ignores_stale_active_status_in_identity_map(
+    db_session, db_factory, target, expected_code
+):
+    watch = await make_active_watch(db_session)
+    if target == "plan":
+        model = PlanVersion
+        row_id = watch.active_plan_version_id
+        new_status = PlanStatus.SUPERSEDED.value
+    else:
+        model = SchemaVersion
+        row_id = watch.active_schema_version_id
+        new_status = SchemaStatus.SUPERSEDED.value
+    assert row_id is not None
+    stale_identity_map_row = await db_session.get(model, row_id)
+    assert stale_identity_map_row is not None
+    assert stale_identity_map_row.status == "ACTIVE"
+
+    async with db_factory() as other:
+        stale_row = await other.get(model, row_id)
+        assert stale_row is not None
+        stale_row.status = new_status
+        await other.commit()
+
+    with pytest.raises(RunError) as exc:
+        await create_baseline_run(db_session, watch, budget_limit_usd=Decimal("1"))
+    assert exc.value.code == expected_code
+
+    async with db_factory() as session:
         assert await count(session, Run) == 0
         assert await count(session, Job) == 0
         assert await count(session, RunStage) == 0
@@ -524,6 +737,53 @@ async def test_invalid_screening_batch_persists_paid_cost_and_marks_failed(
 
 
 @pytest.mark.asyncio
+async def test_gateway_schema_validation_failure_persists_paid_cost_and_fails_run(
+    db_session,
+):
+    watch = await make_active_watch(db_session)
+    gateway = SchemaValidationFailureGateway()
+    services = make_services(gateway, FakeConnector())
+    run = await create_baseline_run(db_session, watch, budget_limit_usd=Decimal("1"))
+
+    finished = await BaselineRunner(services).run(db_session, run.id)
+    await db_session.refresh(finished)
+
+    assert gateway.calls == 1
+    assert finished.status == RunStatus.FAILED.value
+    assert finished.actual_cost_usd == SCREENING_COST
+
+    model_calls = (
+        await db_session.scalars(select(ModelCall).where(ModelCall.run_id == run.id))
+    ).all()
+    assert len(model_calls) == 1
+    assert model_calls[0].cost_usd == SCREENING_COST
+
+    run_paper = await db_session.scalar(
+        select(RunPaper).where(RunPaper.run_id == run.id)
+    )
+    assert run_paper is not None
+    assert run_paper.screening_status == "FAILED"
+    assert run_paper.attempts == 1
+    assert run_paper.error_class == "ScreeningValidationError"
+
+    assert (
+        await db_session.scalar(
+            select(func.count())
+            .select_from(ScreeningDecision)
+            .where(ScreeningDecision.run_id == run.id)
+        )
+        == 0
+    )
+    stage = await db_session.scalar(
+        select(RunStage).where(
+            RunStage.run_id == run.id, RunStage.stage == "SCREENING"
+        )
+    )
+    assert stage is not None
+    assert stage.status == StageStatus.FAILED.value
+
+
+@pytest.mark.asyncio
 async def test_mapping_failure_rolls_back_partial_batch_and_keeps_paid_cost(
     db_session, monkeypatch
 ):
@@ -564,6 +824,83 @@ async def test_mapping_failure_rolls_back_partial_batch_and_keeps_paid_cost(
     )
     assert watch_paper is not None
     assert watch_paper.inclusion_status == "PENDING"
+
+    assert (
+        await db_session.scalar(
+            select(func.count())
+            .select_from(ScreeningDecision)
+            .where(ScreeningDecision.run_id == run_id)
+        )
+        == 0
+    )
+    stage = await db_session.scalar(
+        select(RunStage).where(
+            RunStage.run_id == run_id, RunStage.stage == "SCREENING"
+        )
+    )
+    assert stage is not None
+    assert stage.status == StageStatus.FAILED.value
+
+
+@pytest.mark.asyncio
+async def test_multi_row_mapping_failure_rolls_back_all_rows_and_keeps_paid_cost(
+    db_session, monkeypatch
+):
+    from researchflow.services import screening as screening_module
+
+    watch = await make_active_watch(db_session)
+    gateway = FakeScreenGateway()
+    services = make_services(
+        gateway, TwoPaperConnector(), screening_batch_size=2
+    )
+    run = await create_baseline_run(db_session, watch, budget_limit_usd=Decimal("1"))
+    run_id = run.id
+    watch_id = watch.id
+
+    original_decision = screening_module.ScreeningDecision
+    decision_calls = 0
+
+    def fail_on_second_decision(*args, **kwargs):
+        nonlocal decision_calls
+        decision_calls += 1
+        if decision_calls == 2:
+            raise RuntimeError("second decision mapping exploded")
+        return original_decision(*args, **kwargs)
+
+    monkeypatch.setattr(
+        screening_module, "ScreeningDecision", fail_on_second_decision
+    )
+
+    finished = await BaselineRunner(services).run(db_session, run_id)
+    await db_session.refresh(finished)
+
+    assert gateway.calls == 1
+    assert decision_calls == 2
+    assert finished.status == RunStatus.FAILED.value
+    assert finished.actual_cost_usd == SCREENING_COST
+
+    model_calls = (
+        await db_session.scalars(select(ModelCall).where(ModelCall.run_id == run_id))
+    ).all()
+    assert len(model_calls) == 1
+    assert model_calls[0].cost_usd == SCREENING_COST
+
+    run_papers = (
+        await db_session.scalars(select(RunPaper).where(RunPaper.run_id == run_id))
+    ).all()
+    assert len(run_papers) == 2
+    assert {run_paper.screening_status for run_paper in run_papers} == {"PENDING"}
+    assert {run_paper.attempts for run_paper in run_papers} == {0}
+
+    watch_papers = (
+        await db_session.scalars(
+            select(WatchPaper).where(WatchPaper.watch_id == watch_id)
+        )
+    ).all()
+    assert len(watch_papers) == 2
+    assert {watch_paper.inclusion_status for watch_paper in watch_papers} == {
+        "PENDING"
+    }
 
     assert (
         await db_session.scalar(
@@ -636,7 +973,11 @@ async def test_preflight_failure_keeps_paid_cost_and_leaves_batch_untouched(
 async def test_run_api_creates_one_job_and_replays_idempotently(db_session):
     watch = await make_active_watch(db_session)
     watch_id = watch.id
-    services = make_services(FakeScreenGateway(), FakeConnector())
+    services = make_services(
+        FakeScreenGateway(),
+        FakeConnector(),
+        deepseek_flash_model="deepseek-configured-screen",
+    )
     app = make_app(services, db_session)
     transport = ASGITransport(app=app)
 
@@ -653,6 +994,13 @@ async def test_run_api_creates_one_job_and_replays_idempotently(db_session):
         assert body["watch_id"] == str(watch_id)
         assert body["budget_limit_usd"] == 1.0
         assert body["actual_cost_usd"] == 0.0
+
+        stored_run = await db_session.get(Run, uuid.UUID(run_id))
+        assert stored_run is not None
+        assert stored_run.snapshot_json["models"] == {
+            "screen": "deepseek-configured-screen"
+        }
+        assert stored_run.snapshot_json["prompts"] == {"screen": "screen.v1"}
 
         jobs = (await db_session.scalars(select(Job))).all()
         assert len(jobs) == 1
@@ -738,6 +1086,19 @@ async def test_run_api_rejects_a_second_active_run(db_session):
     stored_run = await db_session.get(Run, uuid.UUID(run_id))
     assert stored_run is not None
     assert stored_run.status == RunStatus.QUEUED.value
+
+
+@pytest.mark.asyncio
+async def test_list_runs_for_missing_watch_returns_404(db_session):
+    services = make_services(FakeScreenGateway(), FakeConnector())
+    app = make_app(services, db_session)
+    transport = ASGITransport(app=app)
+
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get(f"/api/v1/watches/{uuid.uuid4()}/runs")
+
+    assert response.status_code == 404
+    assert response.json()["code"] == "WATCH_NOT_FOUND"
 
 
 @pytest.mark.asyncio

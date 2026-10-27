@@ -8,12 +8,16 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from researchflow.api.deps import get_services
 from researchflow.db import get_session
+from researchflow.llm.screen_agent import SCREEN_PROMPT_VERSION
 from researchflow.models import Run, Watch
+from researchflow.runtime import Services
 from researchflow.services.runs import RunError, create_baseline_run
 
 router = APIRouter(tags=["runs"])
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
+ServicesDep = Annotated[Services, Depends(get_services)]
 MISSING_CODES = {"WATCH_NOT_FOUND", "RUN_NOT_FOUND"}
 
 
@@ -52,6 +56,7 @@ async def create_run(
     watch_id: uuid.UUID,
     payload: RunCreate,
     session: SessionDep,
+    services: ServicesDep,
 ):
     watch = await session.get(Watch, watch_id)
     if watch is None:
@@ -62,6 +67,8 @@ async def create_run(
             watch,
             budget_limit_usd=payload.budget_limit_usd,
             idempotency_key=payload.idempotency_key,
+            screen_model=services.settings.deepseek_flash_model,
+            screen_prompt_version=SCREEN_PROMPT_VERSION,
         )
     except RunError as exc:
         return _run_error(exc)
@@ -73,6 +80,9 @@ async def list_runs(
     watch_id: uuid.UUID,
     session: SessionDep,
 ):
+    watch = await session.get(Watch, watch_id)
+    if watch is None:
+        return _error("WATCH_NOT_FOUND", 404)
     runs = (
         await session.scalars(
             select(Run)

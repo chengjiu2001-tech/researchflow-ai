@@ -178,9 +178,10 @@ async def run_screening(
                 run_paper.screening_status = screening_status
                 run_paper.error_class = None
                 run_paper.error_detail = None
-                watch_paper.inclusion_status = screening_status
-                watch_paper.decision_source = DecisionSource.AUTO.value
-                watch_paper.last_evaluated_plan_version_id = plan_row.id
+                if watch_paper.decision_source != DecisionSource.HUMAN.value:
+                    watch_paper.inclusion_status = screening_status
+                    watch_paper.decision_source = DecisionSource.AUTO.value
+                    watch_paper.last_evaluated_plan_version_id = plan_row.id
                 session.add(
                     ScreeningDecision(
                         watch_paper_id=watch_paper.id,

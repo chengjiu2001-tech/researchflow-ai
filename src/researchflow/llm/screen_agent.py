@@ -5,7 +5,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from researchflow.llm.gateway import JsonGateway, LLMError, LLMResult
+from researchflow.llm.gateway import JsonGateway, LLMError, LLMResult, LLMValidationError
 from researchflow.services.compiler import PlanDraft
 
 SCREEN_SYSTEM = """你是文献筛选 Agent。逐条判断候选论文是否满足计划的纳入规则并触发排除规则。
@@ -14,6 +14,7 @@ SCREEN_SYSTEM = """你是文献筛选 Agent。逐条判断候选论文是否满�
 BORDERLINE 只用于摘要信息不足以明确判断的情况。不要编造标题或摘要。
 """
 
+SCREEN_MODEL = "deepseek-flash"
 SCREEN_PROMPT_VERSION = "screen.v1"
 
 
@@ -54,7 +55,7 @@ class ScreenAgent:
         self,
         gateway: JsonGateway,
         *,
-        model: str = "deepseek-flash",
+        model: str = SCREEN_MODEL,
         prompt_version: str = SCREEN_PROMPT_VERSION,
     ) -> None:
         self.gateway = gateway
@@ -76,15 +77,21 @@ class ScreenAgent:
             },
             ensure_ascii=False,
         )
-        result = await self.gateway.complete_json(
-            model=self.model,
-            system=SCREEN_SYSTEM,
-            user=user,
-            response_model=ScreeningBatchResult,
-            thinking=False,
-            temperature=0,
-            max_tokens=2000,
-        )
+        try:
+            result = await self.gateway.complete_json(
+                model=self.model,
+                system=SCREEN_SYSTEM,
+                user=user,
+                response_model=ScreeningBatchResult,
+                thinking=False,
+                temperature=0,
+                max_tokens=2000,
+            )
+        except LLMValidationError as exc:
+            raise ScreeningValidationError(
+                f"screen gateway returned a schema-invalid paid response: {exc}",
+                exc.result,
+            ) from exc
         if not isinstance(result.content, ScreeningBatchResult):
             raise ScreeningValidationError(
                 "screen gateway returned an unexpected content type", result

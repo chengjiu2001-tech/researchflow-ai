@@ -17,6 +17,7 @@ from researchflow.enums import (
     StageStatus,
     WatchStatus,
 )
+from researchflow.llm.screen_agent import SCREEN_MODEL, SCREEN_PROMPT_VERSION
 from researchflow.models import (
     Job,
     PlanVersion,
@@ -57,6 +58,8 @@ async def create_baseline_run(
     *,
     budget_limit_usd: Decimal | None = None,
     idempotency_key: str | None = None,
+    screen_model: str = SCREEN_MODEL,
+    screen_prompt_version: str = SCREEN_PROMPT_VERSION,
 ) -> Run:
     if budget_limit_usd is not None and budget_limit_usd < 0:
         raise RunError("INVALID_BUDGET")
@@ -74,13 +77,10 @@ async def create_baseline_run(
     if locked_watch is None:
         await session.rollback()
         raise RunError("WATCH_NOT_FOUND")
-    if locked_watch.status == WatchStatus.ARCHIVED.value:
-        await session.rollback()
-        raise RunError("WATCH_ARCHIVED")
-    if locked_watch.status != WatchStatus.ACTIVE.value:
-        await session.rollback()
-        raise RunError("WATCH_NOT_ACTIVE")
 
+    # A replayed creation returns its original Run even if the Watch moved to
+    # ARCHIVED/PAUSED after that Run was created. Lifecycle checks apply only
+    # to a new Run.
     if idempotency_key:
         existing = await session.scalar(
             select(Run).where(
@@ -91,6 +91,13 @@ async def create_baseline_run(
         if existing is not None:
             await session.commit()
             return existing
+
+    if locked_watch.status == WatchStatus.ARCHIVED.value:
+        await session.rollback()
+        raise RunError("WATCH_ARCHIVED")
+    if locked_watch.status != WatchStatus.ACTIVE.value:
+        await session.rollback()
+        raise RunError("WATCH_NOT_ACTIVE")
 
     active = await session.scalar(
         select(Run).where(
@@ -108,8 +115,16 @@ async def create_baseline_run(
     ):
         await session.rollback()
         raise RunError("PLAN_NOT_APPROVED")
-    plan = await session.get(PlanVersion, locked_watch.active_plan_version_id)
-    schema = await session.get(SchemaVersion, locked_watch.active_schema_version_id)
+    plan = await session.scalar(
+        select(PlanVersion)
+        .where(PlanVersion.id == locked_watch.active_plan_version_id)
+        .execution_options(populate_existing=True)
+    )
+    schema = await session.scalar(
+        select(SchemaVersion)
+        .where(SchemaVersion.id == locked_watch.active_schema_version_id)
+        .execution_options(populate_existing=True)
+    )
     if plan is None or plan.status != PlanStatus.ACTIVE.value:
         await session.rollback()
         raise RunError("PLAN_NOT_APPROVED")
@@ -125,7 +140,12 @@ async def create_baseline_run(
         budget_limit_usd=(
             budget_limit_usd if budget_limit_usd is not None else Decimal("10.00")
         ),
-        snapshot_json={"plan": plan.plan_json, "schema": schema.fields_json},
+        snapshot_json={
+            "plan": plan.plan_json,
+            "schema": schema.fields_json,
+            "models": {"screen": screen_model},
+            "prompts": {"screen": screen_prompt_version},
+        },
         idempotency_key=idempotency_key,
         trigger_type="MANUAL",
     )

@@ -2,7 +2,7 @@ from decimal import Decimal
 
 import pytest
 
-from researchflow.llm.gateway import LLMError, LLMResult, LLMUsage
+from researchflow.llm.gateway import LLMError, LLMResult, LLMUsage, LLMValidationError
 from researchflow.llm.screen_agent import (
     ScreenAgent,
     ScreeningBatchResult,
@@ -113,6 +113,29 @@ async def test_screen_agent_rejects_unexpected_content_with_the_paid_result():
     with pytest.raises(ScreeningValidationError) as exc:
         await ScreenAgent(gateway).screen_batch(plan(), records)
     assert exc.value.result.input_hash == "h" * 64
+
+
+@pytest.mark.asyncio
+async def test_screen_agent_translates_a_gateway_validation_error_with_the_paid_result():
+    records = [ScreeningRecord(record_id="a", title="A", abstract="abstract a")]
+    paid_result = LLMResult(
+        content=ScreeningBatchResult(decisions=[]),
+        model="deepseek-flash",
+        provider_model="deepseek-flash",
+        usage=LLMUsage(11, 2, 3),
+        cost_usd=Decimal("0.000020"),
+        request_id="req-invalid-schema",
+        input_hash="i" * 64,
+    )
+
+    class InvalidSchemaGateway:
+        async def complete_json(self, **kwargs):
+            raise LLMValidationError("response failed schema validation", paid_result)
+
+    with pytest.raises(ScreeningValidationError) as exc:
+        await ScreenAgent(InvalidSchemaGateway()).screen_batch(plan(), records)
+
+    assert exc.value.result is paid_result
 
 
 @pytest.mark.asyncio

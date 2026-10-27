@@ -14,6 +14,7 @@ from researchflow.llm.gateway import (
     LLMError,
     LLMResult,
     LLMUsage,
+    LLMValidationError,
     record_model_call,
 )
 from researchflow.models import ModelCall
@@ -159,6 +160,46 @@ async def test_invalid_json_is_an_llm_error():
             await gateway.complete_json(
                 model="deepseek-flash", system="s", user="u", response_model=Answer
             )
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_schema_invalid_response_carries_the_paid_usage_and_cost(monkeypatch):
+    monkeypatch.setattr(
+        "researchflow.llm.gateway.utcnow",
+        lambda: datetime(2026, 10, 25, 12, 0, tzinfo=UTC),
+    )
+    respx.post("https://api.deepseek.com/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            headers={"x-request-id": "req-invalid-schema"},
+            json={
+                "id": "chat-invalid",
+                "model": "deepseek-flash-1017",
+                "choices": [{"message": {"content": '{"unexpected":"shape"}'}}],
+                "usage": {
+                    "prompt_tokens": 100,
+                    "prompt_cache_hit_tokens": 80,
+                    "completion_tokens": 20,
+                },
+            },
+        )
+    )
+    async with httpx.AsyncClient() as client:
+        gateway = DeepSeekGateway(make_settings(), client=client)
+        with pytest.raises(LLMValidationError) as excinfo:
+            await gateway.complete_json(
+                model="deepseek-flash", system="s", user="u", response_model=Answer
+            )
+
+    assert isinstance(excinfo.value, LLMError)
+    result = excinfo.value.result
+    assert result.usage == LLMUsage(100, 80, 20)
+    # (80 cache-hit * 0.003 + 20 miss * 0.15 + 20 output * 0.60) / 1M
+    assert result.cost_usd == Decimal("0.000015")
+    assert result.model == "deepseek-flash"
+    assert result.provider_model == "deepseek-flash-1017"
+    assert result.request_id == "req-invalid-schema"
 
 
 @pytest.mark.asyncio

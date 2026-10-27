@@ -43,6 +43,18 @@ class LLMResult:
     input_hash: str
 
 
+class LLMValidationError(LLMError):
+    """A paid model response whose content does not match the response model."""
+
+    def __init__(self, message: str, result: LLMResult) -> None:
+        super().__init__(message)
+        self.result = result
+
+
+class _UnparsedContent(BaseModel):
+    raw_text: str
+
+
 class JsonGateway(Protocol):
     async def complete_json(
         self,
@@ -188,11 +200,6 @@ class DeepSeekGateway:
         if not isinstance(content_text, str) or not content_text:
             raise LLMError("DeepSeek returned empty content")
 
-        try:
-            parsed = response_model.model_validate_json(content_text)
-        except (ValidationError, ValueError) as exc:
-            raise LLMError(f"invalid JSON for {response_model.__name__}: {exc}") from exc
-
         usage_data = data.get("usage") or {}
         input_tokens = int(usage_data.get("prompt_tokens", 0))
         cached = int(usage_data.get("prompt_cache_hit_tokens", 0))
@@ -202,15 +209,33 @@ class DeepSeekGateway:
         usage = LLMUsage(input_tokens, cached, output_tokens, thinking_tokens)
         at = utcnow()
         cost = calculate_cost_usd(model, usage, at)
+        provider_model = str(data.get("model") or model)
+        request_id = response.headers.get("x-request-id") or data.get("id")
         input_hash = hashlib.sha256(f"{model}\n{system}\n{user}".encode()).hexdigest()
+
+        try:
+            parsed = response_model.model_validate_json(content_text)
+        except (ValidationError, ValueError) as exc:
+            result = LLMResult(
+                content=_UnparsedContent(raw_text=content_text),
+                model=model,
+                provider_model=provider_model,
+                usage=usage,
+                cost_usd=cost,
+                request_id=request_id,
+                input_hash=input_hash,
+            )
+            raise LLMValidationError(
+                f"invalid JSON for {response_model.__name__}: {exc}", result
+            ) from exc
 
         return LLMResult(
             content=parsed,
             model=model,
-            provider_model=str(data.get("model") or model),
+            provider_model=provider_model,
             usage=usage,
             cost_usd=cost,
-            request_id=response.headers.get("x-request-id") or data.get("id"),
+            request_id=request_id,
             input_hash=input_hash,
         )
 
