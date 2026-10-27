@@ -32,12 +32,19 @@ async def _lock_writable_watch(session: AsyncSession, watch_id: uuid.UUID) -> Wa
     # Lock the watch before touching plan rows (watch -> plan lock order, as in
     # pilot and approval) and refresh any stale identity-map copy so a
     # concurrent archive or approval is never overwritten by a demotion write.
+    # Use FOR NO KEY UPDATE (key_share=True), never plain FOR UPDATE: plan
+    # generation holds a plan lock through the paid LLM call and then inserts a
+    # model_calls row whose watch_id FK check takes FOR KEY SHARE on this
+    # watch. Plain FOR UPDATE conflicts with that key share while this
+    # transaction waits for the very plan lock generation holds, deadlocking a
+    # paid generation. FOR NO KEY UPDATE is compatible with FOR KEY SHARE but
+    # still conflicts with archive UPDATEs and competing writers.
     # Do not use this in generate_plan_for_version: that path already holds a
     # plan lock and taking a watch lock there would invert the lock order.
     watch = await session.scalar(
         select(Watch)
         .where(Watch.id == watch_id)
-        .with_for_update()
+        .with_for_update(key_share=True)
         .execution_options(populate_existing=True)
     )
     if watch is None:
@@ -252,7 +259,7 @@ async def activate_plan(
     locked_watch = await session.scalar(
         select(Watch)
         .where(Watch.id == watch_id)
-        .with_for_update()
+        .with_for_update(key_share=True)
         .execution_options(populate_existing=True)
     )
     if locked_watch is None:

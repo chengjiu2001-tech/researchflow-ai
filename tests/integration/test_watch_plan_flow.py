@@ -1,10 +1,13 @@
+import asyncio
 import uuid
 from datetime import UTC, date, datetime
 from decimal import Decimal
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from researchflow.config import Settings
 from researchflow.connectors.arxiv import ArxivConnector
@@ -17,6 +20,7 @@ from researchflow.llm.gateway import DeepSeekGateway, LLMResult, LLMUsage
 from researchflow.main import create_app
 from researchflow.models import (
     Job,
+    ModelCall,
     Paper,
     PlanVersion,
     Run,
@@ -33,6 +37,7 @@ from researchflow.services.plans import (
     activate_plan,
     create_plan_request,
     edit_plan,
+    generate_plan_for_version,
 )
 from researchflow.services.worker_handlers import build_handlers
 
@@ -52,6 +57,30 @@ class ScriptedGateway:
 
     async def complete_json(self, **kwargs):
         self.calls += 1
+        return LLMResult(
+            content=self.plan,
+            model=kwargs["model"],
+            provider_model="fake",
+            usage=LLMUsage(10, 0, 5),
+            cost_usd=Decimal("0.000010"),
+            request_id="r",
+            input_hash="h" * 64,
+        )
+
+
+class GatedGateway:
+    """Signals when the paid call starts and blocks until the test releases it."""
+
+    def __init__(self, plan: PlanDraft):
+        self.plan = plan
+        self.calls = 0
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def complete_json(self, **kwargs):
+        self.calls += 1
+        self.entered.set()
+        await self.release.wait()
         return LLMResult(
             content=self.plan,
             model=kwargs["model"],
@@ -1233,3 +1262,134 @@ async def test_pilot_noop_returns_usable_plan_when_success_committed_concurrentl
         assert stored_plan.status == PlanStatus.VALIDATED.value
         assert stored_watch is not None
         assert stored_watch.status == WatchStatus.DRAFT.value
+
+
+async def wait_until_watch_locked(db_engine, watch_id, *, timeout: float = 5.0) -> None:
+    """Block until another transaction holds a row lock on the watch."""
+    deadline = asyncio.get_running_loop().time() + timeout
+    async with db_engine.connect() as connection:
+        while True:
+            try:
+                locked = await connection.execute(
+                    select(Watch.id)
+                    .where(Watch.id == watch_id)
+                    .with_for_update(nowait=True)
+                )
+                assert locked.first() is not None
+                # The probe won the race; release the lock and try again.
+                await connection.rollback()
+            except DBAPIError as exc:
+                await connection.rollback()
+                if getattr(exc.orig, "sqlstate", None) != "55P03":
+                    raise
+                return
+            if asyncio.get_running_loop().time() > deadline:
+                pytest.fail("the plan replacement never locked the watch row")
+            await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["create", "edit"])
+async def test_generation_and_plan_replacement_do_not_deadlock(
+    db_session, db_factory, db_engine, operation
+):
+    watch = await make_watch(db_session)
+    watch_id = watch.id
+    plan = await make_plan(
+        db_session, watch, version=1, status=PlanStatus.DRAFT.value
+    )
+    plan_id = plan.id
+    gateway = GatedGateway(plan_draft())
+
+    # Pin each operation to its own connection so the session-level
+    # deadlock_timeout below is guaranteed to apply to the transaction that
+    # deadlocks. 200ms makes an unfixed implementation fail promptly.
+    async with (
+        db_engine.connect() as generation_connection,
+        db_engine.connect() as replacement_connection,
+    ):
+        for connection in (generation_connection, replacement_connection):
+            await connection.execute(text("SET deadlock_timeout = '200ms'"))
+            await connection.commit()
+
+        async def generate():
+            async with AsyncSession(
+                bind=generation_connection, expire_on_commit=False
+            ) as session:
+                return await generate_plan_for_version(session, plan_id, gateway)
+
+        async def replace():
+            async with AsyncSession(
+                bind=replacement_connection, expire_on_commit=False
+            ) as session:
+                if operation == "create":
+                    return await create_plan_request(session, watch_id)
+                return await edit_plan(session, watch_id, 1, plan_draft())
+
+        generation_task = asyncio.create_task(generate())
+        replacement_task: asyncio.Task | None = None
+        try:
+            # complete_json is entered only after the plan row lock is held.
+            await asyncio.wait_for(gateway.entered.wait(), timeout=5)
+            replacement_task = asyncio.create_task(replace())
+            # Prove the replacement holds the watch lock while it waits for
+            # the generation's plan lock; otherwise both tasks could serialize
+            # by accident and the test would pass without exercising the race.
+            await wait_until_watch_locked(db_engine, watch_id)
+            gateway.release.set()
+            results = await asyncio.wait_for(
+                asyncio.gather(
+                    generation_task,
+                    replacement_task,
+                    return_exceptions=True,
+                ),
+                timeout=10,
+            )
+        finally:
+            gateway.release.set()
+            pending = [
+                task
+                for task in (generation_task, replacement_task)
+                if task is not None and not task.done()
+            ]
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+
+    generated, replaced = results
+    assert not isinstance(generated, BaseException), f"generation failed: {generated!r}"
+    assert not isinstance(replaced, BaseException), f"replacement failed: {replaced!r}"
+    assert gateway.calls == 1
+    assert generated.version == 1
+    assert replaced.version == 2
+
+    expected_status = (
+        PlanStatus.DRAFT.value if operation == "create" else PlanStatus.VALIDATED.value
+    )
+    async with db_factory() as session:
+        stored_watch = await session.get(Watch, watch_id)
+        plans = list(
+            await session.scalars(
+                select(PlanVersion)
+                .where(PlanVersion.watch_id == watch_id)
+                .order_by(PlanVersion.version)
+            )
+        )
+        model_calls = await session.scalar(
+            select(func.count())
+            .select_from(ModelCall)
+            .where(ModelCall.watch_id == watch_id)
+        )
+        assert stored_watch is not None
+        assert stored_watch.status == WatchStatus.DRAFT.value
+        assert [(item.version, item.status) for item in plans] == [
+            (1, PlanStatus.SUPERSEDED.value),
+            (2, expected_status),
+        ]
+        if operation == "create":
+            assert plans[1].plan_json == {}
+        else:
+            assert plans[1].plan_json == draft_body()
+            assert plans[1].validation_json["valid"] is True
+        assert model_calls == 1
