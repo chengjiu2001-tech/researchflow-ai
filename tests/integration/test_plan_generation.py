@@ -162,16 +162,20 @@ async def test_edit_rejects_archived_watch(db_session):
 @pytest.mark.asyncio
 async def test_edit_rejects_stale_non_latest_version(db_session):
     watch = await make_watch(db_session)
-    first = await create_plan_request(db_session, watch.id)
+    watch_id = watch.id
+    first = await create_plan_request(db_session, watch_id)
     await generate_plan_for_version(db_session, first.id, FakePlanGateway(draft()))
-    second = await create_plan_request(db_session, watch.id)
+    second = await create_plan_request(db_session, watch_id)
+    second_version = second.version
 
     with pytest.raises(PlanError) as exc:
-        await edit_plan(db_session, watch.id, first.version, draft())
+        # Stale-edit rejection now rolls back the request transaction, which
+        # expires the shared test-session instances; ids were captured above.
+        await edit_plan(db_session, watch_id, first.version, draft())
 
     assert exc.value.code == "PLAN_VERSION_STALE"
-    heads = await open_plan_heads(db_session, watch.id)
-    assert [head.version for head in heads] == [second.version]
+    heads = await open_plan_heads(db_session, watch_id)
+    assert [head.version for head in heads] == [second_version]
 
 
 @pytest.mark.asyncio

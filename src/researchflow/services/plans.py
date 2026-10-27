@@ -28,29 +28,56 @@ async def _get_writable_watch(session: AsyncSession, watch_id: uuid.UUID) -> Wat
     return watch
 
 
-async def create_plan_request(session: AsyncSession, watch_id: uuid.UUID) -> PlanVersion:
-    watch = await _get_writable_watch(session, watch_id)
+async def _lock_writable_watch(session: AsyncSession, watch_id: uuid.UUID) -> Watch:
+    # Lock the watch before touching plan rows (watch -> plan lock order, as in
+    # pilot and approval) and refresh any stale identity-map copy so a
+    # concurrent archive or approval is never overwritten by a demotion write.
+    # Do not use this in generate_plan_for_version: that path already holds a
+    # plan lock and taking a watch lock there would invert the lock order.
+    watch = await session.scalar(
+        select(Watch)
+        .where(Watch.id == watch_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if watch is None:
+        await session.rollback()
+        raise PlanError("WATCH_NOT_FOUND")
+    if watch.status == WatchStatus.ARCHIVED.value:
+        await session.rollback()
+        raise PlanError("WATCH_ARCHIVED")
+    return watch
 
-    existing = await session.scalars(
-        select(PlanVersion).where(
-            PlanVersion.watch_id == watch_id,
-            PlanVersion.status.in_([PlanStatus.DRAFT.value, PlanStatus.VALIDATED.value]),
+
+async def _lock_watch_plans(
+    session: AsyncSession, watch_id: uuid.UUID
+) -> list[PlanVersion]:
+    # Lock the whole head chain in version order so a concurrent generation or
+    # approval cannot fork the head while the replacement is being written.
+    return list(
+        await session.scalars(
+            select(PlanVersion)
+            .where(PlanVersion.watch_id == watch_id)
+            .order_by(PlanVersion.version)
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
     )
-    for old in existing:
-        old.status = PlanStatus.SUPERSEDED.value
+
+
+async def create_plan_request(session: AsyncSession, watch_id: uuid.UUID) -> PlanVersion:
+    watch = await _lock_writable_watch(session, watch_id)
+    plans = await _lock_watch_plans(session, watch_id)
+
+    for old in plans:
+        if old.status in (PlanStatus.DRAFT.value, PlanStatus.VALIDATED.value):
+            old.status = PlanStatus.SUPERSEDED.value
     if watch.status == WatchStatus.PILOT_READY.value:
         # The new head has no pilot; a piloted watch is no longer ready.
+        # ACTIVE is never demoted; the locked row decides, not a stale read.
         watch.status = WatchStatus.DRAFT.value
 
-    version = (
-        await session.scalar(
-            select(func.coalesce(func.max(PlanVersion.version), 0)).where(
-                PlanVersion.watch_id == watch_id
-            )
-        )
-        or 0
-    ) + 1
+    version = max((old.version for old in plans), default=0) + 1
     plan = PlanVersion(
         watch_id=watch_id,
         version=version,
@@ -165,27 +192,29 @@ async def edit_plan(
     version: int,
     draft: PlanDraft,
 ) -> PlanVersion:
-    current = await get_plan_by_version(session, watch_id, version)
+    # Hold the watch lock before reading or touching plan rows so concurrent
+    # archive/approval states are observed under the lock and never overwritten.
+    watch = await _lock_writable_watch(session, watch_id)
+    plans = await _lock_watch_plans(session, watch_id)
+    current = next((plan for plan in plans if plan.version == version), None)
+    if current is None:
+        await session.rollback()
+        raise PlanError("PLAN_NOT_FOUND")
     if current.status == PlanStatus.ACTIVE.value:
+        await session.rollback()
         raise PlanError("ACTIVE_PLAN_CANNOT_BE_EDITED")
-    watch = await _get_writable_watch(session, watch_id)
-    latest = await session.scalar(
-        select(func.max(PlanVersion.version)).where(PlanVersion.watch_id == watch_id)
-    )
+    latest = plans[-1].version if plans else None
     if latest is None or version != latest:
+        await session.rollback()
         raise PlanError("PLAN_VERSION_STALE")
 
     validation = compile_plan(draft, set(watch.sources))
-    others = await session.scalars(
-        select(PlanVersion).where(
-            PlanVersion.watch_id == watch_id,
-            PlanVersion.status.in_([PlanStatus.DRAFT.value, PlanStatus.VALIDATED.value]),
-        )
-    )
-    for other in others:
-        other.status = PlanStatus.SUPERSEDED.value
+    for other in plans:
+        if other.status in (PlanStatus.DRAFT.value, PlanStatus.VALIDATED.value):
+            other.status = PlanStatus.SUPERSEDED.value
     if watch.status == WatchStatus.PILOT_READY.value:
-        # The replacement head has no pilot; an ACTIVE watch is not demoted.
+        # The replacement head has no pilot; an ACTIVE watch is not demoted,
+        # and the locked status decides rather than a stale in-memory read.
         watch.status = WatchStatus.DRAFT.value
     new_plan = PlanVersion(
         watch_id=watch_id,
@@ -244,6 +273,16 @@ async def activate_plan(
     if locked_watch.status == WatchStatus.ARCHIVED.value:
         await session.rollback()
         raise ApprovalError("WATCH_ARCHIVED")
+    # Only the head may be approved. Approving an older validated version
+    # would fork the active head while a newer replacement already exists.
+    latest_version = await session.scalar(
+        select(func.max(PlanVersion.version)).where(
+            PlanVersion.watch_id == locked_watch.id
+        )
+    )
+    if latest_version is None or locked_plan.version != latest_version:
+        await session.rollback()
+        raise ApprovalError("PLAN_VERSION_STALE")
     if locked_plan.status != PlanStatus.VALIDATED.value:
         await session.rollback()
         raise ApprovalError("PLAN_NOT_VALIDATED")

@@ -176,7 +176,11 @@ async def run_pilot(
         await session.rollback()
         raise
     if (locked_plan.pilot_json or {}).get("success"):
-        await session.rollback()
+        # Another session committed a successful pilot while this run was in
+        # flight. The final transaction wrote nothing, so commit to release the
+        # locks and keep the returned instance usable; rolling back here would
+        # expire its attributes and trip MissingGreenlet on the next read.
+        await session.commit()
         return locked_plan
 
     locked_plan.pilot_json = pilot_json
