@@ -24,6 +24,7 @@ from researchflow.llm.gateway import LLMResult, LLMUsage, LLMValidationError
 from researchflow.llm.screen_agent import ScreeningBatchResult, ScreeningDecisionItem
 from researchflow.main import create_app
 from researchflow.models import (
+    DatasetVersion,
     Job,
     ModelCall,
     PlanVersion,
@@ -206,6 +207,23 @@ class PreflightFailGateway(FakeScreenGateway):
             ScreeningBatchResult(decisions=include_decisions(record_ids)),
             model=kwargs["model"],
         )
+
+
+class ArchiveWatchGateway(FakeScreenGateway):
+    """Archives the Watch in another committed session during screening."""
+
+    def __init__(self, session_factory, watch_id):
+        super().__init__()
+        self.session_factory = session_factory
+        self.watch_id = watch_id
+
+    async def complete_json(self, **kwargs):
+        async with self.session_factory() as session:
+            stored_watch = await session.get(Watch, self.watch_id)
+            assert stored_watch is not None
+            stored_watch.status = WatchStatus.ARCHIVED.value
+            await session.commit()
+        return await super().complete_json(**kwargs)
 
 
 def plan() -> PlanDraft:
@@ -1112,3 +1130,112 @@ async def test_get_missing_run_returns_404(db_session):
 
     assert response.status_code == 404
     assert response.json()["code"] == "RUN_NOT_FOUND"
+
+
+@pytest.mark.asyncio
+async def test_execute_baseline_auto_publishes_candidate_dataset(
+    db_session, db_factory
+):
+    watch = await make_active_watch(db_session)
+    watch_id = watch.id
+    run = await create_baseline_run(db_session, watch, budget_limit_usd=Decimal("1"))
+    run_id = run.id
+
+    connector = FakeConnector()
+    gateway = FakeScreenGateway()
+    handlers = build_handlers(make_services(gateway, connector))
+    assert await run_available_once(db_factory, handlers, worker_id="test") is True
+    assert connector.calls == 1
+    assert gateway.calls == 1
+
+    async with db_factory() as session:
+        stored_run = await session.get(Run, run_id)
+        assert stored_run is not None
+        assert stored_run.status == RunStatus.COMPLETED_WITH_WARNINGS.value
+        assert stored_run.actual_cost_usd == SCREENING_COST
+        assert stored_run.dataset_version_id is not None
+        assert any(
+            item["code"] == "EXTRACTION_DEFERRED"
+            for item in stored_run.warnings_json
+        )
+
+        dataset = await session.get(DatasetVersion, stored_run.dataset_version_id)
+        assert dataset is not None
+        assert dataset.version_number == 1
+        assert dataset.kind == "CANDIDATE"
+        assert dataset.status == "REVIEWED"
+
+        stored_watch = await session.get(Watch, watch_id)
+        assert stored_watch is not None
+        assert stored_watch.current_dataset_version_id == dataset.id
+        assert stored_watch.latest_reviewed_version_id == dataset.id
+        assert stored_watch.status == WatchStatus.ACTIVE.value
+
+        stages = (
+            await session.scalars(select(RunStage).where(RunStage.run_id == run_id))
+        ).all()
+        by_name = {stage.stage: stage.status for stage in stages}
+        assert by_name["SCREENING"] == StageStatus.SUCCEEDED.value
+        assert by_name["EXTRACTING"] == StageStatus.SKIPPED.value
+        assert by_name["VERIFYING"] == StageStatus.SKIPPED.value
+        assert by_name["PUBLISHING"] == StageStatus.SUCCEEDED.value
+
+        job = await session.scalar(
+            select(Job).where(Job.payload["run_id"].astext == str(run_id))
+        )
+        assert job is not None
+        assert job.status == JobStatus.SUCCEEDED.value
+        assert await count(session, DatasetVersion) == 1
+
+
+@pytest.mark.asyncio
+async def test_execute_baseline_does_not_publish_after_archive_during_screening(
+    db_session, db_factory
+):
+    watch = await make_active_watch(db_session)
+    watch_id = watch.id
+    run = await create_baseline_run(db_session, watch, budget_limit_usd=Decimal("1"))
+    run_id = run.id
+
+    connector = FakeConnector()
+    gateway = ArchiveWatchGateway(db_factory, watch_id)
+    handlers = build_handlers(make_services(gateway, connector))
+    assert await run_available_once(db_factory, handlers, worker_id="test") is True
+    assert connector.calls == 1
+    assert gateway.calls == 1
+
+    async with db_factory() as session:
+        stored_run = await session.get(Run, run_id)
+        assert stored_run is not None
+        assert stored_run.status == RunStatus.FAILED.value
+        assert stored_run.actual_cost_usd == SCREENING_COST
+        assert stored_run.dataset_version_id is None
+        assert any(
+            item["code"] == "RUN_FAILED"
+            and "WATCH_ARCHIVED" in item["message"]
+            for item in stored_run.warnings_json
+        )
+        assert await count(session, DatasetVersion) == 0
+
+        stored_watch = await session.get(Watch, watch_id)
+        assert stored_watch is not None
+        assert stored_watch.status == WatchStatus.ARCHIVED.value
+        assert stored_watch.current_dataset_version_id is None
+        assert stored_watch.latest_reviewed_version_id is None
+
+        stages = (
+            await session.scalars(select(RunStage).where(RunStage.run_id == run_id))
+        ).all()
+        by_name = {stage.stage: stage for stage in stages}
+        assert by_name["SCREENING"].status == StageStatus.SUCCEEDED.value
+        assert by_name["EXTRACTING"].status == StageStatus.SKIPPED.value
+        assert by_name["VERIFYING"].status == StageStatus.SKIPPED.value
+        assert by_name["PUBLISHING"].status == StageStatus.FAILED.value
+        assert by_name["PUBLISHING"].attempts == 1
+
+        job = await session.scalar(
+            select(Job).where(Job.payload["run_id"].astext == str(run_id))
+        )
+        assert job is not None
+        assert job.status == JobStatus.FAILED.value
+        assert "PublishError: WATCH_ARCHIVED" in (job.last_error or "")

@@ -2,11 +2,13 @@ import uuid
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from researchflow.enums import RunStatus
 from researchflow.jobs import Handler
 from researchflow.models import Job
 from researchflow.runtime import Services
 from researchflow.services.pilot import run_pilot
 from researchflow.services.plans import generate_plan_for_version
+from researchflow.services.publisher import publish_candidate_run
 from researchflow.services.runs import BaselineRunner, mark_run_failed
 
 
@@ -27,7 +29,9 @@ def build_handlers(services: Services) -> dict[str, Handler]:
     async def execute_baseline(session: AsyncSession, job: Job) -> None:
         run_id = uuid.UUID(job.payload["run_id"])
         try:
-            await BaselineRunner(services).run(session, run_id)
+            run = await BaselineRunner(services).run(session, run_id)
+            if run.status == RunStatus.SCREENING.value:
+                await publish_candidate_run(session, run.id)
         except Exception as exc:
             await mark_run_failed(session, run_id, f"{type(exc).__name__}: {exc}")
             raise
