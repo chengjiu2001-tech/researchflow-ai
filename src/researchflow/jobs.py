@@ -9,6 +9,7 @@ from researchflow.enums import JobStatus
 from researchflow.models import Job, utcnow
 
 Handler = Callable[[AsyncSession, Job], Awaitable[None]]
+BeforeClaim = Callable[[], Awaitable[None]]
 
 
 async def enqueue_job(
@@ -144,8 +145,13 @@ async def run_worker(
     *,
     worker_id: str = "worker-1",
     idle_sleep: float = 1.0,
+    before_claim: BeforeClaim | None = None,
 ) -> None:
     while True:
+        if before_claim is not None:
+            # Recovery failures propagate: do not leave an orphaned Run
+            # silently wedged while the worker keeps claiming jobs.
+            await before_claim()
         ran = await run_available_once(session_factory, handlers, worker_id=worker_id)
         if not ran:
             await asyncio.sleep(idle_sleep)

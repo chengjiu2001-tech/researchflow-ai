@@ -5,7 +5,11 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from researchflow.enums import PlanStatus, SchemaStatus, WatchStatus
-from researchflow.llm.gateway import JsonGateway, record_model_call
+from researchflow.llm.gateway import (
+    JsonGateway,
+    LLMValidationError,
+    record_model_call,
+)
 from researchflow.llm.plan_agent import PlanAgent
 from researchflow.models import PlanVersion, SchemaVersion, Watch, utcnow
 from researchflow.services.compiler import PlanDraft, compile_plan
@@ -129,7 +133,36 @@ async def generate_plan_for_version(
         raise
 
     agent = PlanAgent(gateway, model=model)
-    drafted = await agent.draft(watch, feedback=feedback)
+    try:
+        drafted = await agent.draft(watch, feedback=feedback)
+    except LLMValidationError as exc:
+        # The gateway already paid for this call, but raised before a parsed
+        # DraftedPlan existed. Release the plan lock, then record the call in
+        # a fresh transaction without inventing a validation result.
+        watch_uuid = watch.id
+        llm_result = exc.result
+        prompt_version = agent.prompt_version
+        try:
+            await session.rollback()
+            await record_model_call(
+                session,
+                llm_result,
+                watch_id=watch_uuid,
+                run_id=None,
+                stage="PLAN",
+                agent="plan",
+                prompt_version=prompt_version,
+            )
+            await session.commit()
+        except Exception:
+            logger.exception(
+                "failed to record model call for an invalid plan response"
+            )
+            try:
+                await session.rollback()
+            except Exception:
+                logger.exception("failed to roll back session after ledger failure")
+        raise
     try:
         validation = compile_plan(drafted.draft, set(watch.sources))
         plan.plan_json = drafted.draft.model_dump(mode="json", by_alias=True)

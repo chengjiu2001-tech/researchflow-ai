@@ -9,7 +9,7 @@
 - 发现源：OpenAlex、arXiv；LLM：DeepSeek OpenAI-compatible API。
 - 自动发布候选快照，不阻塞人工审核；Phase 0–1 不产生审核项。
 - 每周预算默认 $3–10；单次 Run 有硬预算上限。
-- UI 只读浏览；Phase 0–1 没有 Watch 创建表单，Watch 通过 API 创建。
+- UI 是面向浏览与操作的最小界面：可浏览主题、计划、Run 与数据集，并执行生成计划、Pilot、批准和基线运行；Phase 0–1 没有 Watch 创建表单，Watch 通过 API 创建。
 - Phase 2–4 的字段抽取、证据、审核、增量周更、调度与导出尚未实现。
 
 ## 前置条件
@@ -85,7 +85,7 @@ curl -s -X POST http://127.0.0.1:8000/api/v1/watches \
 2. 打开 `/watches/{id}`，点击“生成新计划”。这会创建异步任务，需要 Worker 运行。
 3. Worker 完成后刷新页面，检查计划、Compiler 验证错误与 Pilot 按钮。
 4. 点击“运行 Pilot”；Pilot 不调用 LLM，用真实来源抽样并给出预计筛选批次/成本/时长。Pilot 成功后计划仍为 `VALIDATED`。
-5. 点击“批准并激活”；批准是同步请求，成功后 Watch 与计划变为 `ACTIVE`。Pilot 未成功时后端拒绝批准。
+5. 点击“批准并激活”；批准是同步请求，成功后计划被激活。`DRAFT` / `PILOT_READY` 的 Watch 变为 `ACTIVE`，`PAUSED` 的 Watch 保持 `PAUSED`，`ARCHIVED` 的 Watch 会被拒绝。Pilot 未成功时后端拒绝批准。
 6. 点击“运行基线”。这是异步任务，需要 Worker；完成后刷新页面。
 7. 查看 `/runs/{id}`（阶段、逐源状态、模型原始筛选计数、警告）、`/datasets/{id}`（计数、DOI/arXiv、元数据快照）与 `/watches/{id}/papers`（按状态与标题筛选）。
 
@@ -108,7 +108,7 @@ export TEST_DATABASE_URL="postgresql+asyncpg://postgres@localhost:5432/researchf
 uv run pytest -q
 ```
 
-`TEST_DATABASE_URL` 未设置时数据库测试会跳过；该 URL 仅用于本机测试。测试使用 FakeConnector 与 FakeGateway，端到端测试覆盖 Watch → Plan → Pilot → Approve → Baseline Run → Candidate Dataset → UI/论文 API。
+`TEST_DATABASE_URL` 未设置时数据库测试会跳过；该 URL 仅用于本机测试。测试使用 FakeConnector 与 FakeGateway，端到端测试覆盖 Watch → Plan → Pilot → Approve → Baseline Run → Candidate Dataset → UI/论文 API。本实现环境未执行真实 DeepSeek、OpenAlex 或 arXiv 在线调用，不能报告 live provider 已端到端验证。
 
 评估筛选质量：
 
@@ -131,6 +131,8 @@ DeepSeek 官方价格（USD / 1M tokens，非高峰 / 高峰）：
 
 Phase 0–1 只在计划生成与基线筛选中调用 LLM；Pilot 不调用 LLM。实际成本写入 `model_calls` 与 `runs.actual_cost_usd`。Run 的 `budget_limit_usd` 是硬上限：达到上限后不再发起新的筛选批次。
 
+手工创建基线 Run 时，若请求未提供 `budget_limit_usd`，服务端使用已锁定 Watch 的 `budget.baseline_usd`；该键缺失时默认 `$10.00`。`POST /api/v1/watches/{id}/runs` 的 `budget_limit_usd` 显式覆盖 Watch 默认值。负数或非有限的预算会被拒绝，且不会创建 Run。
+
 ## 故障排查
 
 - `WATCH_NOT_ACTIVE`：先批准计划，再创建基线 Run。
@@ -139,6 +141,7 @@ Phase 0–1 只在计划生成与基线筛选中调用 LLM；Pilot 不调用 LLM
 - `PLAN_NOT_VALIDATED`：查看计划验证错误，修正或重新生成计划。
 - `WATCH_ARCHIVED`：已归档主题不再接受计划、Pilot、批准或运行操作。
 - Worker 未消费任务：确认 `uv run python -m researchflow.worker` 正在运行，且其 `DATABASE_URL` 与 API 一致。
+- Worker 崩溃后：任务租约过期且没有存活 Worker 时，Worker 的持续扫描会把该 Run 标记为 `FAILED`，写入 `RUN_FAILED` 警告，并将仍在运行的状态与来源标记为失败；之后可重新运行基线。Phase 0–1 不会续跑已付费的筛选批次。
 - 数据库连接失败：确认 PostgreSQL 已启动、`DATABASE_URL` 正确、迁移已执行。
 - OpenAlex/arXiv 限流：查看 Run 的警告与 `source_call_logs`；不要提高并发，arXiv 保持 3 秒单连接限制。
 

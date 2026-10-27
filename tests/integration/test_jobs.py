@@ -4,7 +4,13 @@ from datetime import timedelta
 import pytest
 from sqlalchemy import inspect, select
 
-from researchflow.jobs import claim_job, enqueue_job, fail_job, run_available_once
+from researchflow.jobs import (
+    claim_job,
+    enqueue_job,
+    fail_job,
+    run_available_once,
+    run_worker,
+)
 from researchflow.models import Job, utcnow
 
 
@@ -188,3 +194,19 @@ async def test_fail_job_retry_sets_future_available_at_and_truncates_error(db_fa
         assert job.lease_until is None
         assert job.last_error == "x" * 4000
         assert job.available_at > before
+
+
+@pytest.mark.asyncio
+async def test_run_worker_calls_before_claim_each_iteration(db_factory):
+    calls = 0
+
+    async def before_claim() -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 3:
+            raise RuntimeError("stop worker")
+
+    with pytest.raises(RuntimeError, match="stop worker"):
+        await run_worker(db_factory, {}, idle_sleep=0, before_claim=before_claim)
+
+    assert calls == 3

@@ -4,7 +4,7 @@ import pytest
 from sqlalchemy import select
 
 from researchflow.enums import PlanStatus, WatchStatus
-from researchflow.llm.gateway import LLMResult, LLMUsage
+from researchflow.llm.gateway import LLMResult, LLMUsage, LLMValidationError
 from researchflow.llm.plan_agent import PLAN_PROMPT_VERSION, PLAN_SYSTEM
 from researchflow.models import ModelCall, PlanVersion, Watch
 from researchflow.services.compiler import (
@@ -34,6 +34,29 @@ class FakePlanGateway:
             cost_usd=Decimal("0.000100"),
             request_id="fake-request",
             input_hash="a" * 64,
+        )
+
+
+class InvalidPlanGateway:
+    def __init__(self, draft: PlanDraft):
+        self.draft = draft
+        self.calls = 0
+
+    async def complete_json(self, **kwargs):
+        self.calls += 1
+        raise LLMValidationError(
+            "plan response failed schema validation",
+            LLMResult(
+                content=self.draft,
+                model=kwargs["model"],
+                provider_model="fake-provider-model",
+                usage=LLMUsage(
+                    input_tokens=100, cached_input_tokens=0, output_tokens=50
+                ),
+                cost_usd=Decimal("0.000321"),
+                request_id="invalid-plan-request",
+                input_hash="b" * 64,
+            ),
         )
 
 
@@ -254,3 +277,61 @@ async def test_ledger_failure_does_not_replace_the_original_error(db_session, mo
     assert calls == []
     stored = await db_session.get(PlanVersion, plan_id)
     assert stored.status == PlanStatus.DRAFT.value
+
+
+@pytest.mark.asyncio
+async def test_plan_validation_error_records_the_paid_call(db_session):
+    watch = await make_watch(db_session)
+    watch_id = watch.id
+    plan = await create_plan_request(db_session, watch_id)
+    plan_id = plan.id
+    gateway = InvalidPlanGateway(draft())
+
+    with pytest.raises(LLMValidationError):
+        await generate_plan_for_version(db_session, plan_id, gateway)
+
+    assert gateway.calls == 1
+    calls = (await db_session.execute(ModelCall.__table__.select())).all()
+    assert len(calls) == 1
+    assert calls[0].watch_id == watch_id
+    assert calls[0].run_id is None
+    assert calls[0].stage == "PLAN"
+    assert calls[0].agent == "plan"
+    assert calls[0].cost_usd == Decimal("0.000321")
+    assert calls[0].prompt_version == PLAN_PROMPT_VERSION
+    assert calls[0].provider_model == "fake-provider-model"
+
+    stored = await db_session.get(PlanVersion, plan_id)
+    assert stored is not None
+    assert stored.status == PlanStatus.DRAFT.value
+    assert stored.plan_json == {}
+    assert stored.validation_json == {}
+
+
+@pytest.mark.asyncio
+async def test_plan_validation_error_ledger_failure_keeps_original_error(
+    db_session, monkeypatch, caplog
+):
+    watch = await make_watch(db_session)
+    plan = await create_plan_request(db_session, watch.id)
+    plan_id = plan.id
+    gateway = InvalidPlanGateway(draft())
+
+    def explode_record(*args, **kwargs):
+        raise RuntimeError("ledger failure")
+
+    monkeypatch.setattr(
+        "researchflow.services.plans.record_model_call", explode_record
+    )
+
+    with pytest.raises(LLMValidationError):
+        await generate_plan_for_version(db_session, plan_id, gateway)
+
+    assert gateway.calls == 1
+    assert "failed to record model call" in caplog.text
+    calls = (await db_session.execute(ModelCall.__table__.select())).all()
+    assert calls == []
+    stored = await db_session.get(PlanVersion, plan_id)
+    assert stored is not None
+    assert stored.status == PlanStatus.DRAFT.value
+    assert stored.plan_json == {}

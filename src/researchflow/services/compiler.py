@@ -72,6 +72,8 @@ def compile_plan(draft: PlanDraft, allowed_sources: set[str]) -> PlanValidation:
     unknown = set(sources) - allowed_sources
     if unknown:
         errors.append(f"unsupported sources: {sorted(unknown)}")
+    for source in sorted(allowed_sources - set(sources)):
+        errors.append(f"allowed source not declared in sources: {source}")
 
     query_sources = {query.source for query in draft.source_queries}
     for source in sources:

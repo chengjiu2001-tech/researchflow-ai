@@ -1,12 +1,13 @@
 import re
 import uuid
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, text
 
+from researchflow import worker as worker_module
 from researchflow.config import Settings
 from researchflow.connectors.base import ConnectorCapabilities, SearchPage, SourcePaper
 from researchflow.db import get_session
@@ -19,7 +20,7 @@ from researchflow.enums import (
     StageStatus,
     WatchStatus,
 )
-from researchflow.jobs import run_available_once
+from researchflow.jobs import enqueue_job, run_available_once
 from researchflow.llm.gateway import LLMResult, LLMUsage, LLMValidationError
 from researchflow.llm.screen_agent import ScreeningBatchResult, ScreeningDecisionItem
 from researchflow.main import create_app
@@ -39,6 +40,7 @@ from researchflow.models import (
     utcnow,
 )
 from researchflow.runtime import Services
+from researchflow.services import runs as runs_service
 from researchflow.services.compiler import FieldSpec, PlanDraft, PlanTimeRange, SourceQuery
 from researchflow.services.ingest import ingest_source_paper
 from researchflow.services.runs import (
@@ -241,6 +243,18 @@ def plan() -> PlanDraft:
     )
 
 
+def two_source_plan() -> PlanDraft:
+    return plan().model_copy(
+        update={
+            "sources": ["openalex", "arxiv"],
+            "source_queries": [
+                SourceQuery(source="openalex", query="agent memory"),
+                SourceQuery(source="arxiv", query="all:agent memory"),
+            ],
+        }
+    )
+
+
 def settings(**overrides) -> Settings:
     values = {
         "_env_file": None,
@@ -265,12 +279,15 @@ def make_app(services: Services, session):
     return app
 
 
-async def make_active_watch(session) -> Watch:
+async def make_active_watch(
+    session, *, draft: PlanDraft | None = None
+) -> Watch:
+    active_plan = draft or plan()
     watch = Watch(
         name="Agent memory",
         question="How do agents remember?",
         description="",
-        sources=["openalex"],
+        sources=active_plan.sources,
         time_range={},
         schedule_json={},
         budget_json={},
@@ -282,7 +299,7 @@ async def make_active_watch(session) -> Watch:
         watch_id=watch.id,
         version=1,
         status="ACTIVE",
-        plan_json=plan().model_dump(mode="json"),
+        plan_json=active_plan.model_dump(mode="json"),
         validation_json={"valid": True, "errors": [], "warnings": []},
         pilot_json={"success": True},
         approved_at=utcnow(),
@@ -292,7 +309,9 @@ async def make_active_watch(session) -> Watch:
     schema = SchemaVersion(
         watch_id=watch.id,
         version=1,
-        fields_json=[plan().field_schema[0].model_dump(mode="json")],
+        fields_json=[
+            field.model_dump(mode="json") for field in active_plan.field_schema
+        ],
         status="ACTIVE",
         activated_at=utcnow(),
     )
@@ -306,6 +325,62 @@ async def make_active_watch(session) -> Watch:
 
 async def count(session, model) -> int:
     return await session.scalar(select(func.count()).select_from(model))
+
+
+async def make_crashed_run(session, watch: Watch) -> uuid.UUID:
+    run = await create_baseline_run(
+        session, watch, budget_limit_usd=Decimal("1.00")
+    )
+    run_id = run.id
+    run.status = RunStatus.RETRIEVING.value
+    run.started_at = utcnow()
+    stage = await session.scalar(
+        select(RunStage).where(
+            RunStage.run_id == run_id, RunStage.stage == "RETRIEVING"
+        )
+    )
+    assert stage is not None
+    stage.status = StageStatus.RUNNING.value
+    stage.attempts = 1
+    stage.started_at = utcnow()
+    source = RunSource(
+        run_id=run_id,
+        source="openalex",
+        query_hash="c" * 64,
+        status=SourceRunStatus.RUNNING.value,
+    )
+    session.add(source)
+    job = await session.scalar(
+        select(Job).where(
+            Job.kind == "execute_baseline",
+            Job.payload["run_id"].astext == str(run_id),
+        )
+    )
+    assert job is not None
+    job.status = JobStatus.RUNNING.value
+    job.attempts = 1
+    job.max_attempts = 1
+    job.lease_until = utcnow() - timedelta(seconds=1)
+    await session.commit()
+    return run_id
+
+
+async def stored_run(session, run_id: uuid.UUID) -> Run:
+    run = await session.scalar(
+        select(Run).where(Run.id == run_id).execution_options(populate_existing=True)
+    )
+    assert run is not None
+    return run
+
+
+async def stored_source(session, run_id: uuid.UUID) -> RunSource:
+    source = await session.scalar(
+        select(RunSource)
+        .where(RunSource.run_id == run_id)
+        .execution_options(populate_existing=True)
+    )
+    assert source is not None
+    return source
 
 
 @pytest.mark.asyncio
@@ -473,6 +548,90 @@ async def test_baseline_run_fails_when_every_source_search_fails(db_session):
 
 
 @pytest.mark.asyncio
+async def test_retrieval_database_error_recovers_session_and_source(db_session, monkeypatch):
+    watch = await make_active_watch(db_session)
+    services = make_services(FakeScreenGateway(), FakeConnector())
+    run = await create_baseline_run(db_session, watch, budget_limit_usd=Decimal("1"))
+    run_id = run.id
+    original_ingest = runs_service.ingest_source_paper
+
+    async def broken_ingest(session, watch_id, source_paper):
+        await session.execute(text("SELECT * FROM rf_missing_retrieval_table"))
+        return await original_ingest(session, watch_id, source_paper)
+
+    monkeypatch.setattr(runs_service, "ingest_source_paper", broken_ingest)
+
+    finished = await BaselineRunner(services).run(db_session, run_id)
+
+    stored = await stored_run(db_session, run_id)
+    assert stored.status == RunStatus.SCREENING.value
+
+    sources = (
+        await db_session.scalars(
+            select(RunSource)
+            .where(RunSource.run_id == run_id)
+            .execution_options(populate_existing=True)
+        )
+    ).all()
+    assert len(sources) == 1
+    assert sources[0].status == SourceRunStatus.PARTIAL.value
+    error = sources[0].coverage_gap_json["error"]
+    assert error
+    assert len(error) <= 2000
+    assert any(
+        item["code"] == "SOURCE_SEARCH_FAILED" for item in stored.warnings_json
+    )
+    assert await db_session.scalar(select(func.count()).select_from(Run)) == 1
+    assert finished.id == run_id
+
+
+@pytest.mark.asyncio
+async def test_retrieval_database_error_does_not_block_next_source(db_session, monkeypatch):
+    watch = await make_active_watch(db_session, draft=two_source_plan())
+    services = Services(
+        settings=settings(),
+        gateway=FakeScreenGateway(),
+        connectors={"openalex": FakeConnector(), "arxiv": FakeConnector()},
+    )
+    run = await create_baseline_run(db_session, watch, budget_limit_usd=Decimal("1"))
+    run_id = run.id
+    original_ingest = runs_service.ingest_source_paper
+    ingest_calls = 0
+
+    async def fail_first_ingest(session, watch_id, source_paper):
+        nonlocal ingest_calls
+        ingest_calls += 1
+        if ingest_calls == 1:
+            await session.execute(text("SELECT * FROM rf_missing_retrieval_table"))
+        return await original_ingest(session, watch_id, source_paper)
+
+    monkeypatch.setattr(runs_service, "ingest_source_paper", fail_first_ingest)
+
+    await BaselineRunner(services).run(db_session, run_id)
+
+    sources = (
+        await db_session.scalars(
+            select(RunSource)
+            .where(RunSource.run_id == run_id)
+            .execution_options(populate_existing=True)
+        )
+    ).all()
+    by_source = {source.source: source for source in sources}
+    assert set(by_source) == {"openalex", "arxiv"}
+    assert by_source["openalex"].status == SourceRunStatus.PARTIAL.value
+    assert by_source["openalex"].coverage_gap_json["error"]
+    assert by_source["arxiv"].status == SourceRunStatus.SUCCEEDED.value
+    assert by_source["arxiv"].coverage_gap_json == {}
+    assert by_source["arxiv"].records_new == 1
+
+    run_papers = (
+        await db_session.scalars(select(RunPaper).where(RunPaper.run_id == run_id))
+    ).all()
+    assert len(run_papers) == 1
+    assert await db_session.scalar(select(func.count()).select_from(Run)) == 1
+
+
+@pytest.mark.asyncio
 async def test_baseline_run_stops_when_budget_is_already_exhausted(db_session):
     watch = await make_active_watch(db_session)
     connector = FakeConnector()
@@ -512,6 +671,200 @@ async def test_mark_run_failed_terminates_a_queued_run(db_session):
     assert failed.status == RunStatus.FAILED.value
     assert failed.finished_at is not None
     assert any(item["code"] == "RUN_FAILED" for item in failed.warnings_json)
+
+
+@pytest.mark.asyncio
+async def test_create_baseline_run_uses_watch_baseline_budget(db_session):
+    watch = await make_active_watch(db_session)
+    watch.budget_json = {"baseline_usd": 3.0}
+    await db_session.commit()
+
+    run = await create_baseline_run(db_session, watch, budget_limit_usd=None)
+
+    assert run.budget_limit_usd == Decimal("3")
+
+
+@pytest.mark.asyncio
+async def test_create_baseline_run_explicit_budget_overrides_watch_default(db_session):
+    watch = await make_active_watch(db_session)
+    watch.budget_json = {"baseline_usd": 3.0}
+    await db_session.commit()
+
+    run = await create_baseline_run(
+        db_session, watch, budget_limit_usd=Decimal("1.50")
+    )
+
+    assert run.budget_limit_usd == Decimal("1.50")
+
+
+@pytest.mark.asyncio
+async def test_create_baseline_run_defaults_missing_budget_to_ten(db_session):
+    watch = await make_active_watch(db_session)
+    watch.budget_json = {}
+    await db_session.commit()
+
+    run = await create_baseline_run(db_session, watch, budget_limit_usd=None)
+
+    assert run.budget_limit_usd == Decimal("10.00")
+
+
+@pytest.mark.asyncio
+async def test_create_baseline_run_prefers_locked_watch_budget_over_stale_object(
+    db_session, db_factory
+):
+    watch = await make_active_watch(db_session)
+    watch.budget_json = {"baseline_usd": 2.0}
+    await db_session.commit()
+    watch_id = watch.id
+
+    async with db_factory() as other:
+        stored_watch = await other.get(Watch, watch_id)
+        assert stored_watch is not None
+        stored_watch.budget_json = {"baseline_usd": 7.0}
+        await other.commit()
+
+    run = await create_baseline_run(db_session, watch, budget_limit_usd=None)
+
+    assert run.budget_limit_usd == Decimal("7")
+
+
+@pytest.mark.parametrize("configured_budget", [-1, "Infinity", "not-a-number", None])
+@pytest.mark.asyncio
+async def test_create_baseline_run_rejects_invalid_watch_budget(
+    db_session, configured_budget
+):
+    watch = await make_active_watch(db_session)
+    watch.budget_json = {"baseline_usd": configured_budget}
+    await db_session.commit()
+
+    with pytest.raises(RunError) as exc:
+        await create_baseline_run(db_session, watch, budget_limit_usd=None)
+    assert exc.value.code == "INVALID_BUDGET"
+
+    assert await count(db_session, Run) == 0
+    assert await count(db_session, Job) == 0
+    assert await count(db_session, RunStage) == 0
+
+
+@pytest.mark.parametrize(
+    "override", [Decimal("-1"), Decimal("NaN"), Decimal("Infinity")]
+)
+@pytest.mark.asyncio
+async def test_create_baseline_run_rejects_invalid_budget_override(
+    db_session, override
+):
+    watch = await make_active_watch(db_session)
+
+    with pytest.raises(RunError) as exc:
+        await create_baseline_run(db_session, watch, budget_limit_usd=override)
+    assert exc.value.code == "INVALID_BUDGET"
+
+    assert await count(db_session, Run) == 0
+    assert await count(db_session, Job) == 0
+    assert await count(db_session, RunStage) == 0
+
+
+@pytest.mark.asyncio
+async def test_reconcile_recovers_crashed_run_and_unblocks_watch(db_session):
+    watch = await make_active_watch(db_session)
+    watch_id = watch.id
+    run_id = await make_crashed_run(db_session, watch)
+
+    recovered = await runs_service.reconcile_orphaned_runs(db_session)
+
+    assert recovered == [run_id]
+    run = await stored_run(db_session, run_id)
+    assert run.status == RunStatus.FAILED.value
+    assert run.finished_at is not None
+    warnings = [item for item in run.warnings_json if item["code"] == "RUN_FAILED"]
+    assert len(warnings) == 1
+    assert "worker lease expired" in warnings[0]["message"].lower()
+    assert "recovered as failed" in warnings[0]["message"].lower()
+
+    stage = await db_session.scalar(
+        select(RunStage)
+        .where(RunStage.run_id == run_id, RunStage.stage == "RETRIEVING")
+        .execution_options(populate_existing=True)
+    )
+    assert stage is not None
+    assert stage.status == StageStatus.FAILED.value
+    assert stage.finished_at is not None
+    assert stage.error_detail
+
+    source = await stored_source(db_session, run_id)
+    assert source.status == SourceRunStatus.FAILED.value
+    error = source.coverage_gap_json["error"]
+    assert error
+    assert len(error) <= 2000
+
+    assert await runs_service.reconcile_orphaned_runs(db_session) == []
+
+    fresh_watch = await db_session.get(Watch, watch_id)
+    assert fresh_watch is not None
+    replacement = await create_baseline_run(
+        db_session, fresh_watch, budget_limit_usd=Decimal("1.00")
+    )
+    assert replacement.id != run_id
+    assert replacement.status == RunStatus.QUEUED.value
+
+
+@pytest.mark.asyncio
+async def test_reconcile_keeps_run_with_unexpired_worker_lease(db_session):
+    watch = await make_active_watch(db_session)
+    run = await create_baseline_run(db_session, watch, budget_limit_usd=Decimal("1.00"))
+    run_id = run.id
+    run.status = RunStatus.RETRIEVING.value
+    job = await db_session.scalar(
+        select(Job).where(
+            Job.kind == "execute_baseline",
+            Job.payload["run_id"].astext == str(run_id),
+        )
+    )
+    assert job is not None
+    job.status = JobStatus.RUNNING.value
+    job.attempts = 1
+    job.max_attempts = 1
+    job.lease_until = utcnow() + timedelta(minutes=2)
+    await db_session.commit()
+
+    recovered = await runs_service.reconcile_orphaned_runs(db_session)
+
+    assert recovered == []
+    stored = await stored_run(db_session, run_id)
+    assert stored.status == RunStatus.RETRIEVING.value
+    assert not any(
+        item["code"] == "RUN_FAILED" for item in stored.warnings_json
+    )
+
+
+@pytest.mark.asyncio
+async def test_reconcile_ignores_unrelated_pending_jobs(db_session, db_factory):
+    watch = await make_active_watch(db_session)
+    run = await create_baseline_run(db_session, watch, budget_limit_usd=Decimal("1.00"))
+    run_id = run.id
+    run_job = await db_session.scalar(
+        select(Job).where(
+            Job.kind == "execute_baseline",
+            Job.payload["run_id"].astext == str(run_id),
+        )
+    )
+    assert run_job is not None
+    await db_session.delete(run_job)
+    await db_session.commit()
+    await enqueue_job(db_session, "unrelated", {})
+
+    # The production worker hook opens its own session and runs the recovery
+    # service; an unrelated pending job must not keep this run alive.
+    recovered = await worker_module.recover_orphaned_runs(db_factory)
+
+    assert recovered == [run_id]
+    stored = await stored_run(db_session, run_id)
+    assert stored.status == RunStatus.FAILED.value
+    pending = await db_session.scalar(
+        select(Job).where(Job.kind == "unrelated")
+    )
+    assert pending is not None
+    assert pending.status == JobStatus.PENDING.value
 
 
 @pytest.mark.asyncio

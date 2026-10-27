@@ -16,6 +16,7 @@ from researchflow.main import create_app
 from researchflow.models import Paper, PaperIdentifier, PlanVersion, Watch, WatchPaper
 from researchflow.runtime import Services
 from researchflow.services.compiler import FieldSpec, PlanDraft, PlanTimeRange, SourceQuery
+from researchflow.services.runs import RUN_STAGE_NAMES
 from researchflow.services.worker_handlers import build_handlers
 
 SCRIPT_TITLE = "Memory for agents <script>alert(1)</script>"
@@ -214,6 +215,11 @@ async def test_full_candidate_flow_from_http_to_ui(db_session, db_factory):
         assert "逐源状态" in run_page.text
         assert "openalex" in run_page.text
         assert "SUCCEEDED" in run_page.text
+        rendered_stages = re.findall(
+            r"<td>\s*(RETRIEVING|NORMALIZING|SCREENING|EXTRACTING|VERIFYING|PUBLISHING)\s*</td>",
+            run_page.text,
+        )
+        assert rendered_stages == list(RUN_STAGE_NAMES)
 
         dataset_page = await client.get(f"/datasets/{dataset_id}")
         assert dataset_page.status_code == 200
@@ -237,7 +243,7 @@ async def test_full_candidate_flow_from_http_to_ui(db_session, db_factory):
         assert second_page.json()["total"] == 1
 
         title_match = await client.get(
-            f"/api/v1/watches/{watch_id}/papers", params={"q": "Memory"}
+            f"/api/v1/watches/{watch_id}/papers", params={"q": "mEMORY"}
         )
         assert title_match.status_code == 200
         assert title_match.json()["total"] == 1

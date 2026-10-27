@@ -1,5 +1,7 @@
+import logging
 import uuid
-from decimal import Decimal
+from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from time import perf_counter
 
 from sqlalchemy import select
@@ -9,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from researchflow.config import Settings
 from researchflow.connectors.base import AcademicConnector, SearchSpec
 from researchflow.enums import (
+    JobStatus,
     PlanStatus,
     RunMode,
     RunStatus,
@@ -36,6 +39,8 @@ from researchflow.services.ingest import IdentityConflict, ingest_source_paper
 from researchflow.services.screening import append_warning, run_screening
 from researchflow.state import TERMINAL_RUN_STATUSES, assert_run_transition
 
+logger = logging.getLogger(__name__)
+
 RUN_STAGE_NAMES = (
     "RETRIEVING",
     "NORMALIZING",
@@ -44,12 +49,24 @@ RUN_STAGE_NAMES = (
     "VERIFYING",
     "PUBLISHING",
 )
+DEFAULT_BASELINE_BUDGET_USD = Decimal("10.00")
+ORPHANED_RUN_ERROR = "worker lease expired; run recovered as failed"
 
 
 class RunError(RuntimeError):
     def __init__(self, code: str) -> None:
         super().__init__(code)
         self.code = code
+
+
+def _resolve_baseline_budget(value: object) -> Decimal:
+    try:
+        budget = Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError) as exc:
+        raise RunError("INVALID_BUDGET") from exc
+    if not budget.is_finite() or budget < 0:
+        raise RunError("INVALID_BUDGET")
+    return budget
 
 
 async def create_baseline_run(
@@ -61,9 +78,6 @@ async def create_baseline_run(
     screen_model: str = SCREEN_MODEL,
     screen_prompt_version: str = SCREEN_PROMPT_VERSION,
 ) -> Run:
-    if budget_limit_usd is not None and budget_limit_usd < 0:
-        raise RunError("INVALID_BUDGET")
-
     # Ignore the caller's possibly stale Watch for every decision. Lock the
     # row (FOR NO KEY UPDATE, compatible with paid-call FK key-share locks)
     # and refresh it, holding the lock through commit.
@@ -98,6 +112,19 @@ async def create_baseline_run(
     if locked_watch.status != WatchStatus.ACTIVE.value:
         await session.rollback()
         raise RunError("WATCH_NOT_ACTIVE")
+
+    raw_budget = (
+        budget_limit_usd
+        if budget_limit_usd is not None
+        else (locked_watch.budget_json or {}).get(
+            "baseline_usd", DEFAULT_BASELINE_BUDGET_USD
+        )
+    )
+    try:
+        resolved_budget = _resolve_baseline_budget(raw_budget)
+    except RunError:
+        await session.rollback()
+        raise
 
     active = await session.scalar(
         select(Run).where(
@@ -137,9 +164,7 @@ async def create_baseline_run(
         mode=RunMode.BASELINE.value,
         plan_version_id=plan.id,
         schema_version_id=schema.id,
-        budget_limit_usd=(
-            budget_limit_usd if budget_limit_usd is not None else Decimal("10.00")
-        ),
+        budget_limit_usd=resolved_budget,
         snapshot_json={
             "plan": plan.plan_json,
             "schema": schema.fields_json,
@@ -197,12 +222,100 @@ async def mark_run_failed(
         stage.finished_at = utcnow()
         stage.error_class = "RunFailure"
         stage.error_detail = error[:2000]
+    running_sources = (
+        await session.scalars(
+            select(RunSource).where(
+                RunSource.run_id == run.id,
+                RunSource.status == SourceRunStatus.RUNNING.value,
+            )
+        )
+    ).all()
+    for source in running_sources:
+        source.status = SourceRunStatus.FAILED.value
+        source.coverage_gap_json = {"error": error[:2000]}
     assert_run_transition(run.status, RunStatus.FAILED.value)
     run.status = RunStatus.FAILED.value
     run.finished_at = utcnow()
     append_warning(run, "RUN_FAILED", error[:500])
     await session.commit()
     return run
+
+
+def _job_has_live_owner(job: Job | None, now: datetime) -> bool:
+    if job is None:
+        return False
+    if job.status == JobStatus.PENDING.value:
+        return True
+    if job.status != JobStatus.RUNNING.value:
+        return False
+    if job.lease_until is not None and job.lease_until > now:
+        return True
+    if job.lease_until is not None and job.attempts < job.max_attempts:
+        # The queue's normal lease sweep will requeue this job.
+        return True
+    return False
+
+
+async def reconcile_orphaned_runs(
+    session: AsyncSession, *, now: datetime | None = None
+) -> list[uuid.UUID]:
+    """Fail baseline Runs whose worker Job can no longer still be running.
+
+    Phase 0-1 does not resume or retry interrupted paid batches. This recovery
+    only terminalizes the orphaned Run so the Watch is no longer wedged.
+    """
+    current_time = now or utcnow()
+    runs = list(
+        await session.scalars(
+            select(Run).where(Run.status.not_in(TERMINAL_RUN_STATUSES))
+        )
+    )
+    if not runs:
+        return []
+
+    run_ids = {run.id for run in runs}
+    run_ids_by_text = {str(run_id): run_id for run_id in run_ids}
+    jobs = list(
+        await session.scalars(
+            select(Job)
+            .where(
+                Job.kind == "execute_baseline",
+                Job.payload["run_id"].astext.in_(list(run_ids_by_text)),
+            )
+            .order_by(Job.created_at)
+        )
+    )
+    jobs_by_run: dict[uuid.UUID, Job] = {}
+    for job in jobs:
+        raw_run_id = job.payload.get("run_id") if job.payload else None
+        try:
+            job_run_id = uuid.UUID(str(raw_run_id))
+        except (TypeError, ValueError):
+            continue
+        if job_run_id not in run_ids:
+            continue
+        existing = jobs_by_run.get(job_run_id)
+        if existing is None or job.created_at >= existing.created_at:
+            jobs_by_run[job_run_id] = job
+
+    candidate_ids = [
+        run_id
+        for run_id in run_ids_by_text.values()
+        if not _job_has_live_owner(jobs_by_run.get(run_id), current_time)
+    ]
+
+    recovered: list[uuid.UUID] = []
+    for run_id in candidate_ids:
+        try:
+            failed = await mark_run_failed(session, run_id, ORPHANED_RUN_ERROR)
+        except Exception:
+            # Keep sweeping: each successful recovery commits independently.
+            await session.rollback()
+            logger.exception("failed to recover orphaned run %s", run_id)
+            continue
+        if failed is not None and failed.status == RunStatus.FAILED.value:
+            recovered.append(run_id)
+    return recovered
 
 
 class BaselineRunner:
@@ -271,6 +384,8 @@ class BaselineRunner:
         from researchflow.services.compiler import PlanDraft
 
         plan = PlanDraft.model_validate(run.snapshot_json["plan"])
+        run_id = run.id
+        watch_id = watch.id
         settings: Settings = self.services.settings
         cap = settings.baseline_candidate_cap
         candidate_count = 0
@@ -321,12 +436,13 @@ class BaselineRunner:
                 status=SourceRunStatus.RUNNING.value,
             )
             session.add(run_source)
+            await session.flush()
+            run_source_id = run_source.id
             await session.commit()
 
             cursor = None
             page_number = 0
             source_had_success = False
-            source_error: str | None = None
             try:
                 while True:
                     if candidate_count >= cap:
@@ -366,7 +482,7 @@ class BaselineRunner:
                         run_source.records_seen += 1
                         try:
                             result = await ingest_source_paper(
-                                session, watch.id, source_paper
+                                session, watch_id, source_paper
                             )
                         except IdentityConflict as exc:
                             append_warning(
@@ -409,21 +525,39 @@ class BaselineRunner:
                     cursor = page.next_cursor
             except Exception as exc:
                 source_error = f"{type(exc).__name__}: {exc}"
-                run_source.coverage_gap_json = {"error": source_error[:2000]}
+                source_status = (
+                    SourceRunStatus.PARTIAL
+                    if source_had_success
+                    else SourceRunStatus.FAILED
+                )
+                # The failed statement aborted the transaction. Roll back
+                # before touching ORM state, then persist the failure through
+                # a fresh transaction loaded only by captured ids.
+                await session.rollback()
+                run = await self._reload_run(session, run_id)
+                stored_source = await session.scalar(
+                    select(RunSource)
+                    .where(RunSource.id == run_source_id)
+                    .execution_options(populate_existing=True)
+                )
+                if run is None or stored_source is None:
+                    raise
+                stored_source.coverage_gap_json = {"error": source_error[:2000]}
+                stored_source.status = source_status.value
                 append_warning(
                     run,
                     "SOURCE_SEARCH_FAILED",
                     f"{query.source} '{query.query}': {source_error}"[:500],
                 )
-            finally:
-                run_source.status = (
-                    SourceRunStatus.SUCCEEDED.value
-                    if source_had_success and source_error is None
-                    else SourceRunStatus.PARTIAL.value
-                    if source_had_success
-                    else SourceRunStatus.FAILED.value
-                )
                 await session.commit()
+                continue
+
+            run_source.status = (
+                SourceRunStatus.SUCCEEDED.value
+                if source_had_success
+                else SourceRunStatus.FAILED.value
+            )
+            await session.commit()
 
         if cap_reached:
             append_warning(

@@ -22,6 +22,7 @@ from researchflow.models import (
     Watch,
     WatchPaper,
 )
+from researchflow.services.runs import RUN_STAGE_NAMES
 
 router = APIRouter(include_in_schema=False)
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
@@ -139,6 +140,10 @@ async def run_page(
             .order_by(RunStage.stage)
         )
     ).all()
+    stage_order = {name: index for index, name in enumerate(RUN_STAGE_NAMES)}
+    stages = sorted(
+        stages, key=lambda stage: stage_order.get(stage.stage, len(stage_order))
+    )
     run_papers = (
         await session.scalars(select(RunPaper).where(RunPaper.run_id == run.id))
     ).all()

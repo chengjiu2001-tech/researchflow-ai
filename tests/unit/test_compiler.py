@@ -47,6 +47,18 @@ def test_every_source_needs_a_query():
     assert any("arxiv" in error for error in validation.errors)
 
 
+def test_every_allowed_source_must_be_declared():
+    draft = valid_draft().model_copy(
+        update={
+            "sources": ["openalex"],
+            "source_queries": [SourceQuery(source="openalex", query="agent memory")],
+        }
+    )
+    validation = compile_plan(draft, {"openalex", "arxiv"})
+    assert validation.valid is False
+    assert any("arxiv" in error for error in validation.errors)
+
+
 def test_query_cannot_be_a_url():
     draft = valid_draft().model_copy(
         update={
