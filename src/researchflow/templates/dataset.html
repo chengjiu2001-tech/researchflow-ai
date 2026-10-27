@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+{% block title %}Dataset v{{ dataset.version_number }} · ResearchFlow AI{% endblock %}
+{% block content %}
+<h1>候选数据集 v{{ dataset.version_number }}</h1>
+<p>
+  {% if watch %}<a href="/watches/{{ watch.id }}">{{ watch.name }}</a> · {% endif %}
+  <span class="badge">{{ dataset.status }}</span> · {{ dataset.kind }}
+</p>
+<p class="muted">Phase 0–1 仅发布纳入论文的元数据快照；字段抽取、证据与审核在 Phase 2 启用。</p>
+
+<div class="card">
+  <h2 style="margin-top:0">计数</h2>
+  <div class="grid">
+    {% for key, value in (dataset.counts_json or {}).items() %}
+      <div><strong>{{ value }}</strong><div class="muted">{{ key }}</div></div>
+    {% endfor %}
+  </div>
+</div>
+
+<div class="card">
+  <table>
+    <thead><tr><th>标题</th><th>日期</th><th>DOI</th><th>arXiv</th><th>抽取</th></tr></thead>
+    <tbody>
+      {% for paper in (dataset.manifest_json or {}).get("papers", []) %}
+      <tr>
+        <td>
+          {% set href = (paper.get("url") or "")|safe_http_url %}
+          {% if href %}<a href="{{ href }}" rel="noopener noreferrer" target="_blank">{{ paper.get("title", "") }}</a>{% else %}{{ paper.get("title", "") }}{% endif %}
+        </td>
+        <td>{{ paper.get("publication_date") or "" }}</td>
+        <td>{{ paper.get("doi") or "" }}</td>
+        <td>{{ paper.get("arxiv_id") or "" }}</td>
+        <td>{{ (dataset.manifest_json or {}).get("extraction_status", "") }}</td>
+      </tr>
+      {% else %}
+      <tr><td colspan="5" class="muted">没有纳入论文。</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}

@@ -14,5 +14,39 @@ services:
       interval: 5s
       timeout: 3s
       retries: 20
+
+  migrate:
+    build: .
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      DATABASE_URL: "postgresql+asyncpg://researchflow:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db:5432/researchflow"
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    build: .
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: "postgresql+asyncpg://researchflow:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db:5432/researchflow"
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  worker:
+    build: .
+    command: ["python", "-m", "researchflow.worker"]
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: "postgresql+asyncpg://researchflow:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db:5432/researchflow"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
 volumes:
   researchflow_pgdata:

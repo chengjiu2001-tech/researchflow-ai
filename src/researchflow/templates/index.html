@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% block title %}研究主题 · ResearchFlow AI{% endblock %}
+{% block content %}
+<h1>研究主题</h1>
+<p class="muted">所有数据保存在本机 PostgreSQL；只保存元数据，不缓存也不公开分发全文。</p>
+<div class="card">
+  <table>
+    <thead><tr><th>名称</th><th>状态</th><th>来源</th><th>当前数据</th></tr></thead>
+    <tbody>
+      {% for watch in watches %}
+      <tr>
+        <td><a href="/watches/{{ watch.id }}">{{ watch.name }}</a></td>
+        <td><span class="badge">{{ watch.status }}</span></td>
+        <td>{{ watch.sources|join(", ") }}</td>
+        <td>
+          {% if watch.current_dataset_version_id %}已发布{% else %}尚未发布{% endif %}
+        </td>
+      </tr>
+      {% else %}
+      <tr><td colspan="4" class="muted">还没有主题。先通过 API 创建 Watch，例如 README 中的 curl 示例。</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}

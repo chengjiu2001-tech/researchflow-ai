@@ -1,0 +1,76 @@
+{% extends "base.html" %}
+{% block title %}Run {{ run.id }} · ResearchFlow AI{% endblock %}
+{% block content %}
+<h1>Run 详情</h1>
+<p>
+  {% if watch %}<a href="/watches/{{ watch.id }}">{{ watch.name }}</a> · {% endif %}
+  <span class="badge">{{ run.status }}</span>
+</p>
+<p class="muted">模式 {{ run.mode }} · 预算 ${{ run.budget_limit_usd }} · 实际 ${{ run.actual_cost_usd }}</p>
+
+<div class="card">
+  <h2 style="margin-top:0">阶段</h2>
+  <table>
+    <thead><tr><th>阶段</th><th>状态</th><th>尝试</th><th>开始</th><th>结束</th><th>错误</th></tr></thead>
+    <tbody>
+      {% for stage in stages %}
+      <tr>
+        <td>{{ stage.stage }}</td>
+        <td><span class="badge">{{ stage.status }}</span></td>
+        <td>{{ stage.attempts }}</td>
+        <td>{{ stage.started_at|local_time }}</td>
+        <td>{{ stage.finished_at|local_time }}</td>
+        <td>{{ stage.error_detail or "" }}</td>
+      </tr>
+      {% else %}
+      <tr><td colspan="6" class="muted">没有阶段记录。</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+<div class="card">
+  <h2 style="margin-top:0">逐源状态</h2>
+  <table>
+    <thead><tr><th>来源</th><th>状态</th><th>读取</th><th>新增</th><th>覆盖缺口</th></tr></thead>
+    <tbody>
+      {% for source in sources %}
+      <tr>
+        <td>{{ source.source }}</td>
+        <td><span class="badge">{{ source.status }}</span></td>
+        <td>{{ source.records_seen }}</td>
+        <td>{{ source.records_new }}</td>
+        <td>{{ (source.coverage_gap_json or {}).get("error", "") }}</td>
+      </tr>
+      {% else %}
+      <tr><td colspan="5" class="muted">没有来源记录。</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+<div class="card">
+  <h2 style="margin-top:0">本次筛选计数（模型原始）</h2>
+  <p class="muted">这是本次 Run 的模型筛选原始计数；数据集计数以人工调整后的有效归属为准。</p>
+  <div class="grid">
+    {% for key, value in counts.items() %}
+      <div><strong>{{ value }}</strong><div class="muted">{{ key }}</div></div>
+    {% endfor %}
+  </div>
+</div>
+
+{% if run.warnings_json %}
+<div class="card">
+  <h2 style="margin-top:0">警告</h2>
+  {% for warning in run.warnings_json %}
+    <div class="warning"><code>{{ warning.get("code", "") }}</code> {{ warning.get("message", "") }}</div>
+  {% endfor %}
+</div>
+{% endif %}
+
+{% if dataset %}
+<div class="card">
+  <a href="/datasets/{{ dataset.id }}">查看候选数据集 v{{ dataset.version_number }}</a>
+</div>
+{% endif %}
+{% endblock %}

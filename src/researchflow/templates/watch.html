@@ -1,0 +1,94 @@
+{% extends "base.html" %}
+{% block title %}{{ watch.name }} · ResearchFlow AI{% endblock %}
+{% block content %}
+<h1>{{ watch.name }}</h1>
+<p class="muted">{{ watch.question }}</p>
+<p><span class="badge">{{ watch.status }}</span> 来源：{{ watch.sources|join(", ") }} · <a href="/watches/{{ watch.id }}/papers">候选论文（{{ included_count }} 纳入）</a></p>
+
+{% if watch.status == "ARCHIVED" %}
+<div class="warning">该主题已归档，仅只读展示；不再提供计划、Pilot、批准或基线运行操作。</div>
+{% else %}
+<div class="card">
+  <button type="button" data-action="/api/v1/watches/{{ watch.id }}/plans">生成新计划</button>
+  {% if latest_plan and latest_plan.status == "VALIDATED" %}
+    <button type="button" data-action="/api/v1/watches/{{ watch.id }}/plans/{{ latest_plan.version }}/pilot">运行 Pilot</button>
+    {% if latest_plan.pilot_json and latest_plan.pilot_json.get("success") %}
+      <button type="button" class="primary" data-action="/api/v1/watches/{{ watch.id }}/plans/{{ latest_plan.version }}/approve" data-body="{}">批准并激活</button>
+    {% endif %}
+  {% endif %}
+  {% if watch.status == "ACTIVE" %}
+    <button type="button" class="primary" data-action="/api/v1/watches/{{ watch.id }}/runs" data-body="{}">运行基线</button>
+  {% endif %}
+  <p class="muted">生成计划、Pilot 与基线运行会创建异步任务，需要 Worker 运行；批准为同步操作。处理完成后刷新本页。</p>
+</div>
+{% endif %}
+
+{% if latest_plan %}
+{% set plan_json = latest_plan.plan_json or {} %}
+<div class="card">
+  <h2 style="margin-top:0">计划 v{{ latest_plan.version }} <span class="badge">{{ latest_plan.status }}</span></h2>
+  {% if plan_json %}
+    <p><strong>{{ plan_json.get("topic", "") }}</strong></p>
+    <p class="muted">{{ plan_json.get("summary", "") }}</p>
+    <p>概念：{{ plan_json.get("concepts", [])|join(", ") }}</p>
+    <p>查询：</p>
+    <ul>
+      {% for query in plan_json.get("source_queries", []) %}
+      <li><code>{{ query.get("source", "") }}</code> — {{ query.get("query", "") }}</li>
+      {% endfor %}
+    </ul>
+    <p>字段：{{ plan_json.get("field_schema", [])|map(attribute="label")|join("、") }}</p>
+  {% endif %}
+  {% for error in (latest_plan.validation_json or {}).get("errors", []) %}
+    <div class="warning error">{{ error }}</div>
+  {% endfor %}
+  {% set pilot = latest_plan.pilot_json or {} %}
+  {% if pilot %}
+    <p>Pilot：{{ "通过" if pilot.get("success") else "未通过" }} · 去重候选 {{ pilot.get("unique_candidates", 0) }} · 预计筛选 {{ pilot.get("estimated_screening_calls", 0) }} 批 / ${{ pilot.get("estimated_screening_usd", 0) }} / 约 {{ pilot.get("estimated_screening_minutes", 0) }} 分钟</p>
+    {% for sample in pilot.get("samples", []) %}
+      <div class="muted">· {{ sample.get("title", "") }}</div>
+    {% endfor %}
+  {% endif %}
+</div>
+{% endif %}
+
+<h2>运行记录</h2>
+<div class="card">
+  <table>
+    <thead><tr><th>时间</th><th>状态</th><th>候选</th><th>成本</th><th></th></tr></thead>
+    <tbody>
+      {% for run in runs %}
+      <tr>
+        <td>{{ run.created_at|local_time }}</td>
+        <td><span class="badge">{{ run.status }}</span></td>
+        <td>{{ run_counts.get(run.id, 0) }}</td>
+        <td>${{ run.actual_cost_usd }} / ${{ run.budget_limit_usd }}</td>
+        <td><a href="/runs/{{ run.id }}">详情</a></td>
+      </tr>
+      {% else %}
+      <tr><td colspan="5" class="muted">还没有运行。</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+<h2>数据集</h2>
+<div class="card">
+  <table>
+    <thead><tr><th>版本</th><th>类型</th><th>状态</th><th>纳入</th><th></th></tr></thead>
+    <tbody>
+      {% for dataset in datasets %}
+      <tr>
+        <td>v{{ dataset.version_number }}</td>
+        <td>{{ dataset.kind }}</td>
+        <td><span class="badge">{{ dataset.status }}</span></td>
+        <td>{{ (dataset.counts_json or {}).get("included", 0) }}</td>
+        <td><a href="/datasets/{{ dataset.id }}">查看</a></td>
+      </tr>
+      {% else %}
+      <tr><td colspan="5" class="muted">还没有已发布的数据集。</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}

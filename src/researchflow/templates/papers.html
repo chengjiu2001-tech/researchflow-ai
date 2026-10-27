@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+{% block title %}{{ watch.name }} 论文 · ResearchFlow AI{% endblock %}
+{% block content %}
+<h1>{{ watch.name }} · 候选论文</h1>
+<p><a href="/watches/{{ watch.id }}">返回主题</a></p>
+<form method="get">
+  <select name="status">
+    {% for option in ["ALL", "INCLUDED", "EXCLUDED", "BORDERLINE", "PENDING", "FAILED"] %}
+      <option value="{{ option }}" {% if status == option %}selected{% endif %}>{{ option }}</option>
+    {% endfor %}
+  </select>
+  <input name="q" value="{{ q }}" maxlength="200" placeholder="按标题筛选">
+  <button type="submit">筛选</button>
+</form>
+<div class="card">
+  <table>
+    <thead><tr><th>标题</th><th>日期</th><th>来源</th><th>状态</th><th>作者</th></tr></thead>
+    <tbody>
+      {% for watch_paper, paper in rows %}
+      <tr>
+        <td>
+          {% set href = (paper.url or "")|safe_http_url %}
+          {% if href %}<a href="{{ href }}" rel="noopener noreferrer" target="_blank">{{ paper.title }}</a>{% else %}{{ paper.title }}{% endif %}
+        </td>
+        <td>{{ paper.publication_date or "" }}</td>
+        <td>{{ paper.venue or "" }}</td>
+        <td><span class="badge">{{ watch_paper.inclusion_status }}</span></td>
+        <td>{{ paper.authors|join(", ") }}</td>
+      </tr>
+      {% else %}
+      <tr><td colspan="5" class="muted">没有符合条件的论文。</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+<p class="muted">最多显示 200 条。当前 Phase 0–1 只展示元数据，不展示未抽取字段。DOI/arXiv 标识在数据集详情页显示。</p>
+{% endblock %}
