@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import httpx
 
@@ -7,6 +7,11 @@ from researchflow.connectors.arxiv import ArxivConnector
 from researchflow.connectors.base import AcademicConnector
 from researchflow.connectors.openalex import OpenAlexConnector
 from researchflow.llm.gateway import DeepSeekGateway, JsonGateway
+from researchflow.services.mailer import (
+    EmailSender,
+    NullEmailSender,
+    SmtpEmailSender,
+)
 
 
 @dataclass(frozen=True)
@@ -14,6 +19,7 @@ class Services:
     settings: Settings
     gateway: JsonGateway
     connectors: dict[str, AcademicConnector]
+    email_sender: EmailSender = field(default_factory=NullEmailSender)
 
 
 def build_services(settings: Settings | None = None) -> Services:
@@ -27,4 +33,5 @@ def build_services(settings: Settings | None = None) -> Services:
         settings=settings,
         gateway=DeepSeekGateway(settings),
         connectors=connectors,
+        email_sender=SmtpEmailSender(settings),
     )
