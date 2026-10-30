@@ -375,6 +375,26 @@ async def test_request_enforces_schema_and_thinking_flag():
 
 
 @pytest.mark.asyncio
+@respx.mock
+async def test_request_explicitly_disables_thinking_when_flag_is_false():
+    route = respx.post("https://api.deepseek.com/chat/completions").mock(
+        return_value=success_response()
+    )
+    async with httpx.AsyncClient() as client:
+        gateway = DeepSeekGateway(make_settings(), client=client)
+        await gateway.complete_json(
+            model="deepseek-flash",
+            system="system prompt",
+            user="user prompt",
+            response_model=Answer,
+            thinking=False,
+        )
+
+    payload = json.loads(route.calls.last.request.content)
+    assert payload["thinking"] == {"type": "disabled"}
+
+
+@pytest.mark.asyncio
 async def test_default_client_uses_configured_timeout():
     gateway = DeepSeekGateway(make_settings(request_timeout_s=7.5))
     try:

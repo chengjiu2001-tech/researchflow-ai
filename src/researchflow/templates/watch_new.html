@@ -1,0 +1,67 @@
+{% extends "base.html" %}
+{% block title %}新建研究主题 · ResearchFlow AI{% endblock %}
+{% block content %}
+<h1>新建研究主题</h1>
+<p class="muted">创建后先生成计划、运行 Pilot 并批准，才会开始检索。计划批准前不会产生模型筛选费用。</p>
+
+{% if errors %}
+<div class="warning error">
+  <strong>请检查以下内容：</strong>
+  <ul>
+    {% for error in errors %}<li>{{ error }}</li>{% endfor %}
+  </ul>
+</div>
+{% endif %}
+
+<form method="post" action="/watches/new">
+  <div class="card">
+    <h2 style="margin-top:0">研究问题</h2>
+    <p><label>主题名称<br><input name="name" value="{{ form.name }}" size="60" maxlength="200" required></label></p>
+    <p><label>研究问题<br><textarea name="question" rows="4" cols="80" required>{{ form.question }}</textarea></label></p>
+    <p><label>补充描述（可选）<br><textarea name="description" rows="2" cols="80">{{ form.description }}</textarea></label></p>
+    <fieldset>
+      <legend>检索来源</legend>
+      {% for source in sources %}
+      <label style="margin-right:16px">
+        <input type="checkbox" name="sources" value="{{ source }}" {% if source in form.sources %}checked{% endif %}>
+        {{ source_labels.get(source, source) }}
+      </label>
+      {% endfor %}
+    </fieldset>
+  </div>
+
+  <div class="card">
+    <h2 style="margin-top:0">时间范围与自动检查</h2>
+    <p>
+      <label>起始日期 <input type="date" name="time_from" value="{{ form.time_from }}"></label>
+      <label>截止日期（留空表示持续更新） <input type="date" name="time_to" value="{{ form.time_to }}"></label>
+    </p>
+    <p>
+      <label>频率
+        <select name="frequency">
+          <option value="daily" {% if form.frequency == "daily" %}selected{% endif %}>每日</option>
+          <option value="weekly" {% if form.frequency == "weekly" %}selected{% endif %}>每周</option>
+          <option value="monthly" {% if form.frequency == "monthly" %}selected{% endif %}>每月</option>
+        </select>
+      </label>
+      <label>日期 <input name="day" value="{{ form.day }}" size="6"></label>
+      <span class="muted">每周用 MON..SUN；每月用 1..31；每日忽略。</span>
+      <label>时间 <input type="time" name="time" value="{{ form.time }}"></label>
+    </p>
+    <label><input type="checkbox" name="catch_up" value="1" {% if form.catch_up %}checked{% endif %}> 错过时补跑最近一次</label>
+    <p class="muted">时区固定为 Asia/Shanghai；自动任务只执行增量检查。</p>
+  </div>
+
+  <div class="card">
+    <h2 style="margin-top:0">预算</h2>
+    <p>
+      <label>每次增量预算（USD） <input name="weekly_usd" value="{{ form.weekly_usd }}" size="10"></label>
+      <label>基线运行预算（USD） <input name="baseline_usd" value="{{ form.baseline_usd }}" size="10"></label>
+    </p>
+    <label><input type="checkbox" name="hard_stop" value="1" {% if form.hard_stop %}checked{% endif %}> 达到预算时停止新增筛选</label>
+  </div>
+
+  <button type="submit" class="primary">创建主题</button>
+  <a class="button" href="/">取消</a>
+</form>
+{% endblock %}

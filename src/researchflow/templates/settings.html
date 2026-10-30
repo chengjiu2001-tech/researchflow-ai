@@ -1,0 +1,54 @@
+{% extends "base.html" %}
+{% block title %}设置 · ResearchFlow AI{% endblock %}
+{% block content %}
+<h1>设置</h1>
+<p><a href="/notifications">查看通知记录</a></p>
+
+{% if saved %}<div class="notice">设置已保存。开关与收件人变更只影响后续通知。</div>{% endif %}
+{% if test_sent %}<div class="notice">测试邮件已发送，请检查收件箱。</div>{% endif %}
+{% if test_error %}<div class="warning error">{{ test_error }}</div>{% endif %}
+{% for error in errors %}<div class="warning error">{{ error }}</div>{% endfor %}
+
+<div class="card">
+  <h2 style="margin-top:0">本月占用</h2>
+  {% if budget.get("enabled") %}
+    <p>月份 <strong>{{ budget.get("period", "") }}</strong> · 已花 ${{ budget.get("spent_usd", "0.00") }} · 预占 ${{ budget.get("reserved_usd", "0.00") }} · 占用 ${{ budget.get("committed_usd", "0.00") }} · 可用 ${{ budget.get("available_usd", "0.00") }} / 上限 ${{ budget.get("limit_usd", "0.00") }}</p>
+    {% if budget.get("overage_usd", "0.00") != "0.00" %}
+      <div class="warning">已超出月度上限 ${{ budget.get("overage_usd") }}。</div>
+    {% endif %}
+  {% else %}
+    <div class="warning">月度预算当前未启用；以下数字仍按同一公式计算，仅用于审计。</div>
+    <p>月份 {{ budget.get("period", "") }} · 已花 ${{ budget.get("spent_usd", "0.00") }} · 预占 ${{ budget.get("reserved_usd", "0.00") }} · 可用 ${{ budget.get("available_usd", "0.00") }} / 上限 ${{ budget.get("limit_usd", "0.00") }}</p>
+  {% endif %}
+  <p class="muted">预算按 Asia/Shanghai 自然月统计，全系统共用一个上限；修改上限不会取消已排队或已开始的运行。“预占”是未结束运行剩余预算与计划生成预留之和。</p>
+</div>
+
+<div class="card">
+  <h2 style="margin-top:0">预算与邮件通知</h2>
+  <form method="post" action="/settings">
+    <p><label><input type="checkbox" name="monthly_budget_enabled" value="1" {% if form.get("monthly_budget_enabled") %}checked{% endif %}> 启用全系统月度预算保护</label></p>
+    <p><label>月度上限（USD） <input type="text" name="monthly_budget_usd" value="{{ form.get('monthly_budget_usd', '') }}" size="10"></label></p>
+    <p><label>收件人（最多 20 个，换行或逗号分隔）<br><textarea name="email_recipients" rows="4" cols="60">{{ form.get("email_recipients", "") }}</textarea></label></p>
+    <p><label><input type="checkbox" name="digest_email_enabled" value="1" {% if form.get("digest_email_enabled") %}checked{% endif %}> 每轮运行摘要邮件</label></p>
+    <p><label><input type="checkbox" name="failure_alerts_enabled" value="1" {% if form.get("failure_alerts_enabled") %}checked{% endif %}> 失败告警邮件</label></p>
+    <p><label><input type="checkbox" name="budget_alerts_enabled" value="1" {% if form.get("budget_alerts_enabled") %}checked{% endif %}> 月度预算阈值告警邮件</label></p>
+    <p class="muted">“每轮运行摘要邮件”在每个非取消终态 Run 后发送纳入/待审核/排除统计，即使本轮无新增；关闭后，失败告警仍可单独发送。开关只影响邮件触发；每次 Run 的摘要仍始终生成。收件人和开关变更不会补发已结束运行的通知。</p>
+    <button type="submit" class="primary">保存设置</button>
+  </form>
+</div>
+
+<div class="card">
+  <h2 style="margin-top:0">SMTP 状态</h2>
+  <p>
+    {% if smtp.configured %}<span class="badge">已配置</span>{% else %}<span class="badge">未配置</span>{% endif %}
+    host {{ smtp.host or "—" }} · port {{ smtp.port or "—" }} · {{ smtp.security }} · from {{ smtp.from_address or "—" }}
+  </p>
+  {% if not smtp.configured %}
+    <p>缺失项：{{ smtp.missing|join(", ") }}</p>
+  {% endif %}
+  <p class="muted">SMTP 主机、账号和密码只能通过 .env 配置，本页不读取、不显示密码。测试邮件不受月度预算限制。</p>
+  <form method="post" action="/settings/test-email">
+    <button type="submit">发送测试邮件</button>
+  </form>
+</div>
+{% endblock %}

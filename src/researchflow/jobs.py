@@ -2,7 +2,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 
-from sqlalchemy import inspect, select, update
+from sqlalchemy import case, inspect, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from researchflow.enums import JobStatus
@@ -61,7 +61,11 @@ async def claim_job(
     statement = (
         select(Job)
         .where(Job.status == JobStatus.PENDING.value, Job.available_at <= now)
-        .order_by(Job.available_at, Job.created_at)
+        .order_by(
+            case((Job.kind == "send_email", 0), else_=1),
+            Job.available_at,
+            Job.created_at,
+        )
         .with_for_update(skip_locked=True)
         .limit(1)
     )

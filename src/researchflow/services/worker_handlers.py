@@ -6,6 +6,7 @@ from researchflow.enums import RunStatus
 from researchflow.jobs import Handler
 from researchflow.models import Job
 from researchflow.runtime import Services
+from researchflow.services.notifications import send_notification
 from researchflow.services.pilot import run_pilot
 from researchflow.services.plans import generate_plan_for_version
 from researchflow.services.publisher import publish_candidate_run
@@ -36,8 +37,12 @@ def build_handlers(services: Services) -> dict[str, Handler]:
             await mark_run_failed(session, run_id, f"{type(exc).__name__}: {exc}")
             raise
 
+    async def send_email(session: AsyncSession, job: Job) -> None:
+        await send_notification(session, job, services)
+
     return {
         "generate_plan": generate_plan,
         "pilot_plan": pilot_plan,
         "execute_baseline": execute_baseline,
+        "send_email": send_email,
     }

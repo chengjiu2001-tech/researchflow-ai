@@ -69,9 +69,10 @@ def memory_paper(
     title: str = "Memory for agents",
     doi: str = "10.1000/one",
     url: str = "https://example.org/1",
+    source: str = "openalex",
 ) -> SourcePaper:
     return SourcePaper(
-        source="openalex",
+        source=source,
         source_record_id=source_record_id,
         title=title,
         abstract="We test a memory module for agents.",
@@ -121,6 +122,29 @@ class FailingConnector(FakeConnector):
     async def search(self, spec):
         self.calls += 1
         raise RuntimeError("all sources unavailable")
+
+
+class MultiPaperConnector(FakeConnector):
+    def __init__(self, name: str, count: int):
+        super().__init__()
+        self.name = name
+        self.count = count
+
+    async def search(self, spec):
+        self.calls += 1
+        return SearchPage(
+            papers=[
+                memory_paper(
+                    source_record_id=f"{self.name}-{index}",
+                    title=f"{self.name} memory {index}",
+                    doi=f"10.1000/{self.name}-{index}",
+                    url=f"https://example.org/{self.name}/{index}",
+                    source=self.name,
+                )
+                for index in range(self.count)
+            ],
+            next_cursor=None,
+        )
 
 
 def llm_result(content, *, cost: Decimal = SCREENING_COST, model: str = "deepseek-flash"):
@@ -545,6 +569,118 @@ async def test_baseline_run_fails_when_every_source_search_fails(db_session):
     assert retrieving is not None
     assert retrieving.status == StageStatus.FAILED.value
     assert retrieving.attempts == 1
+
+
+@pytest.mark.asyncio
+async def test_retrieval_reserves_an_even_quota_for_each_source(db_session):
+    watch = await make_active_watch(db_session, draft=two_source_plan())
+    openalex = MultiPaperConnector("openalex", 4)
+    arxiv = MultiPaperConnector("arxiv", 4)
+    services = Services(
+        settings=settings(baseline_candidate_cap=4),
+        gateway=FakeScreenGateway(),
+        connectors={"openalex": openalex, "arxiv": arxiv},
+    )
+    run = await create_baseline_run(db_session, watch, budget_limit_usd=Decimal("1"))
+
+    finished = await BaselineRunner(services).run(db_session, run.id)
+    await db_session.refresh(finished)
+
+    assert finished.status == RunStatus.SCREENING.value
+    assert openalex.calls == 1
+    assert arxiv.calls == 1
+    sources = (
+        await db_session.scalars(select(RunSource).where(RunSource.run_id == run.id))
+    ).all()
+    by_source = {source.source: source for source in sources}
+    assert set(by_source) == {"openalex", "arxiv"}
+    assert by_source["openalex"].status == SourceRunStatus.SUCCEEDED.value
+    assert by_source["arxiv"].status == SourceRunStatus.SUCCEEDED.value
+    assert by_source["openalex"].records_new == 2
+    assert by_source["arxiv"].records_new == 2
+    assert await count(db_session, RunPaper) == 4
+
+    codes = [item["code"] for item in finished.warnings_json]
+    assert "CANDIDATE_CAP_REACHED" in codes
+    assert "SOURCE_SKIPPED" not in codes
+
+
+@pytest.mark.asyncio
+async def test_retrieval_records_a_source_skipped_by_candidate_cap(db_session):
+    watch = await make_active_watch(db_session, draft=two_source_plan())
+    openalex = MultiPaperConnector("openalex", 4)
+    arxiv = MultiPaperConnector("arxiv", 4)
+    services = Services(
+        settings=settings(baseline_candidate_cap=1),
+        gateway=FakeScreenGateway(),
+        connectors={"openalex": openalex, "arxiv": arxiv},
+    )
+    run = await create_baseline_run(db_session, watch, budget_limit_usd=Decimal("1"))
+
+    finished = await BaselineRunner(services).run(db_session, run.id)
+    await db_session.refresh(finished)
+
+    assert finished.status == RunStatus.SCREENING.value
+    assert openalex.calls == 1
+    assert arxiv.calls == 0
+    sources = (
+        await db_session.scalars(select(RunSource).where(RunSource.run_id == run.id))
+    ).all()
+    by_source = {source.source: source for source in sources}
+    assert set(by_source) == {"openalex", "arxiv"}
+    assert by_source["openalex"].status == SourceRunStatus.SUCCEEDED.value
+    assert by_source["openalex"].records_new == 1
+    assert by_source["arxiv"].status == SourceRunStatus.SKIPPED.value
+    assert by_source["arxiv"].records_seen == 0
+    assert by_source["arxiv"].records_new == 0
+    assert by_source["arxiv"].coverage_gap_json["reason"] == "CANDIDATE_CAP_REACHED"
+    skipped = [
+        item for item in finished.warnings_json if item["code"] == "SOURCE_SKIPPED"
+    ]
+    assert len(skipped) == 1
+    assert "arxiv" in skipped[0]["message"]
+    assert any(
+        item["code"] == "CANDIDATE_CAP_REACHED" for item in finished.warnings_json
+    )
+
+
+@pytest.mark.asyncio
+async def test_retrieval_records_a_failed_source_as_not_retried(db_session):
+    watch = await make_active_watch(db_session, draft=two_source_plan())
+    openalex = FailingConnector()
+    arxiv = MultiPaperConnector("arxiv", 4)
+    services = Services(
+        settings=settings(baseline_candidate_cap=4),
+        gateway=FakeScreenGateway(),
+        connectors={"openalex": openalex, "arxiv": arxiv},
+    )
+    run = await create_baseline_run(db_session, watch, budget_limit_usd=Decimal("1"))
+
+    finished = await BaselineRunner(services).run(db_session, run.id)
+    await db_session.refresh(finished)
+
+    assert finished.status == RunStatus.SCREENING.value
+    assert openalex.calls == 1
+    assert arxiv.calls == 1
+    sources = (
+        await db_session.scalars(select(RunSource).where(RunSource.run_id == run.id))
+    ).all()
+    by_source = {source.source: source for source in sources}
+    assert by_source["openalex"].status == SourceRunStatus.FAILED.value
+    assert by_source["openalex"].records_new == 0
+    assert by_source["openalex"].coverage_gap_json["retried"] is False
+    assert by_source["openalex"].coverage_gap_json["quota"] == 2
+    assert by_source["arxiv"].status == SourceRunStatus.SUCCEEDED.value
+    assert by_source["arxiv"].records_new == 2
+    assert await count(db_session, RunPaper) == 2
+
+    failures = [
+        item
+        for item in finished.warnings_json
+        if item["code"] == "SOURCE_SEARCH_FAILED"
+    ]
+    assert len(failures) == 1
+    assert "no source-level retry" in failures[0]["message"]
 
 
 @pytest.mark.asyncio

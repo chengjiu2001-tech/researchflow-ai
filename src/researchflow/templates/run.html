@@ -6,7 +6,21 @@
   {% if watch %}<a href="/watches/{{ watch.id }}">{{ watch.name }}</a> · {% endif %}
   <span class="badge">{{ run.status }}</span>
 </p>
-<p class="muted">模式 {{ run.mode }} · 预算 ${{ run.budget_limit_usd }} · 实际 ${{ run.actual_cost_usd }}</p>
+<p class="muted">模式 {{ run.mode }} · 触发 {{ run.trigger_type }} · 预算 ${{ run.budget_limit_usd }} · 实际 ${{ run.actual_cost_usd }}</p>
+
+{% if digest %}
+<p><a class="button" href="/digests/{{ digest.id }}">查看本次摘要</a></p>
+{% endif %}
+<p class="muted">
+  通知：
+  {% if run_notification %}
+    <span class="badge">{{ NOTIFICATION_STATUS_LABELS.get(run_notification.status, run_notification.status) }}</span>
+    {% if run_notification.last_error %} · {{ run_notification.last_error }}{% elif run_notification.skip_reason %} · {{ SKIP_REASON_LABELS.get(run_notification.skip_reason, run_notification.skip_reason) }}{% endif %}
+    · <a href="/notifications">通知记录</a>
+  {% else %}
+    未触发邮件
+  {% endif %}
+</p>
 
 <div class="card">
   <h2 style="margin-top:0">阶段</h2>
@@ -32,18 +46,20 @@
 <div class="card">
   <h2 style="margin-top:0">逐源状态</h2>
   <table>
-    <thead><tr><th>来源</th><th>状态</th><th>读取</th><th>新增</th><th>覆盖缺口</th></tr></thead>
+    <thead><tr><th>来源</th><th>窗口</th><th>状态</th><th>读取</th><th>新增</th><th>已知跳过</th><th>覆盖缺口</th></tr></thead>
     <tbody>
       {% for source in sources %}
       <tr>
         <td>{{ source.source }}</td>
+        <td>{% if source.window_from or source.window_to %}{{ source.window_from or "…" }} → {{ source.window_to or "…" }}{% endif %}</td>
         <td><span class="badge">{{ source.status }}</span></td>
         <td>{{ source.records_seen }}</td>
         <td>{{ source.records_new }}</td>
-        <td>{{ (source.coverage_gap_json or {}).get("error", "") }}</td>
+        <td>{{ source.records_known }}</td>
+        <td>{{ (source.coverage_gap_json or {}).get("error") or (source.coverage_gap_json or {}).get("reason") or "" }}</td>
       </tr>
       {% else %}
-      <tr><td colspan="5" class="muted">没有来源记录。</td></tr>
+      <tr><td colspan="7" class="muted">没有来源记录。</td></tr>
       {% endfor %}
     </tbody>
   </table>

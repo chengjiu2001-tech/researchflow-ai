@@ -3,7 +3,20 @@
 {% block content %}
 <h1>{{ watch.name }}</h1>
 <p class="muted">{{ watch.question }}</p>
-<p><span class="badge">{{ watch.status }}</span> 来源：{{ watch.sources|join(", ") }} · <a href="/watches/{{ watch.id }}/papers">候选论文（{{ included_count }} 纳入）</a></p>
+<p><span class="badge">{{ watch.status }}</span> 来源：{{ watch.sources|join(", ") }} · <a href="/watches/{{ watch.id }}/papers">候选论文（{{ included_count }} 纳入）</a> · <a href="/watches/{{ watch.id }}/review">Borderline 人工审核（{{ borderline_count }}）</a></p>
+
+{% if saved == "created" %}
+<div class="notice">主题已创建。下一步：生成计划 → 运行 Pilot → 批准并激活。</div>
+{% elif saved == "plan" %}
+<div class="notice">计划已保存为 v{{ saved_plan_version }} 新版本。请运行 Pilot 并重新批准后生效。</div>
+{% endif %}
+{% if action_error %}<div class="warning error">{{ action_error }}</div>{% endif %}
+
+{% if schedule_saved %}
+<div class="notice">检查计划已保存。</div>
+{% elif schedule_save_error %}
+<div class="warning error">检查计划无效，未保存。</div>
+{% endif %}
 
 {% if watch.status == "ARCHIVED" %}
 <div class="warning">该主题已归档，仅只读展示；不再提供计划、Pilot、批准或基线运行操作。</div>
@@ -13,20 +26,97 @@
   {% if latest_plan and latest_plan.status == "VALIDATED" %}
     <button type="button" data-action="/api/v1/watches/{{ watch.id }}/plans/{{ latest_plan.version }}/pilot">运行 Pilot</button>
     {% if latest_plan.pilot_json and latest_plan.pilot_json.get("success") %}
-      <button type="button" class="primary" data-action="/api/v1/watches/{{ watch.id }}/plans/{{ latest_plan.version }}/approve" data-body="{}">批准并激活</button>
+      {% if not watch.current_dataset_version_id %}
+        <button type="button" class="primary" data-action="/api/v1/watches/{{ watch.id }}/plans/{{ latest_plan.version }}/approve" data-body="{}">批准并激活</button>
+      {% elif impact_preview_fresh %}
+        <button type="button" class="primary"
+          data-action="/api/v1/watches/{{ watch.id }}/plans/{{ latest_plan.version }}/approve"
+          data-body='{"apply_mode": "FUTURE_ONLY", "preview_id": "{{ impact_preview.get("preview_id", "") }}"}'
+          data-confirm="现有文献库保持不变，仅从今往后按新计划检查。确定应用？">应用：仅影响未来检查</button>
+        <button type="button"
+          data-action="/api/v1/watches/{{ watch.id }}/plans/{{ latest_plan.version }}/approve"
+          data-body='{"apply_mode": "RESCREEN_EXISTING", "preview_id": "{{ impact_preview.get("preview_id", "") }}"}'
+          data-confirm="将用新计划重新筛选 {{ impact_preview.get("rescreen", {}).get("eligible", 0) }} 篇自动结论；人工结论不会覆盖，可能产生模型费用。确定应用？">应用：重筛现有自动结论</button>
+        <button type="button"
+          data-action="/api/v1/watches/{{ watch.id }}/plans/{{ latest_plan.version }}/approve"
+          data-body='{"apply_mode": "REBUILD_BASELINE", "preview_id": "{{ impact_preview.get("preview_id", "") }}"}'
+          data-confirm="将按新计划重建基线，可能产生较多模型费用；人工审核结论会保留。确定应用？">应用：重建基线</button>
+        <button type="button" data-action="/api/v1/watches/{{ watch.id }}/plans/{{ latest_plan.version }}/impact-preview">刷新影响预览</button>
+      {% else %}
+        <button type="button" data-action="/api/v1/watches/{{ watch.id }}/plans/{{ latest_plan.version }}/impact-preview">生成影响预览</button>
+      {% endif %}
     {% endif %}
   {% endif %}
   {% if watch.status == "ACTIVE" %}
-    <button type="button" class="primary" data-action="/api/v1/watches/{{ watch.id }}/runs" data-body="{}">运行基线</button>
+    {% if checkpoints or watch.current_dataset_version_id %}
+      <button type="button" class="primary" data-action="/api/v1/watches/{{ watch.id }}/runs" data-body='{"mode": "DELTA"}'>立即检查新论文</button>
+    {% endif %}
+    <button type="button" data-action="/api/v1/watches/{{ watch.id }}/runs" data-body="{}">运行基线</button>
   {% endif %}
-  <p class="muted">生成计划、Pilot 与基线运行会创建异步任务，需要 Worker 运行；批准为同步操作。处理完成后刷新本页。</p>
+  <p class="muted">“立即检查”只检索检查点之后的新窗口，并跳过已有人工/自动结论；“运行基线”会按计划完整窗口重建候选集合。已有数据时修改计划的批准，必须先查看影响预览再选择应用方式。异步任务需要 Worker 运行，处理完成后刷新本页。</p>
 </div>
 {% endif %}
+
+<div class="card">
+  <h2 style="margin-top:0">检查计划</h2>
+  {% if schedule_error %}
+    <div class="warning error">当前保存的检查计划无效，自动调度已停用；请在下方重新保存。</div>
+  {% elif next_scheduled_at %}
+    <p>下次自动检查：<strong>{{ next_scheduled_at|local_time }}</strong>（Asia/Shanghai）</p>
+  {% endif %}
+  {% if watch.status != "ARCHIVED" %}
+  <form method="post" action="/watches/{{ watch.id }}/schedule">
+    {% set sched = watch.schedule_json or {} %}
+    <label>频率
+      <select name="frequency">
+        <option value="daily" {% if sched.get("frequency", "weekly") == "daily" %}selected{% endif %}>每日</option>
+        <option value="weekly" {% if sched.get("frequency", "weekly") == "weekly" %}selected{% endif %}>每周</option>
+        <option value="monthly" {% if sched.get("frequency", "weekly") == "monthly" %}selected{% endif %}>每月</option>
+      </select>
+    </label>
+    <label>日期
+      <input name="day" value="{{ sched.get('day', 'SUN') }}" size="6" aria-describedby="day-help">
+    </label>
+    <span id="day-help" class="muted">每周用 MON..SUN；每月用 1..31（超出当月天数时取月末）；每日忽略。</span>
+    <label>时间
+      <input type="time" name="time" value="{{ sched.get('time', '20:00') }}">
+    </label>
+    <label><input type="checkbox" name="catch_up" value="1" {% if sched.get("catch_up") %}checked{% endif %}> 错过时补跑最近一次</label>
+    <button type="submit">保存检查计划</button>
+  </form>
+  <p class="muted">调度器按 Asia/Shanghai 时区检查；默认错过超过 15 分钟即跳过本次，开启补跑后会在下一次调度时补跑最近一次。自动任务只执行增量检查。</p>
+  {% endif %}
+</div>
+
+<div class="card">
+  <h2 style="margin-top:0">导出实时文献集合</h2>
+  <p class="muted">按当前人工审核后的实时状态导出；RIS 文件可直接导入 EndNote。已发布数据集快照保持不变。</p>
+  <table>
+    <thead><tr><th>集合</th><th>数量</th><th>导出</th></tr></thead>
+    <tbody>
+      {% for export_status, label, count in [("INCLUDED", "纳入（Included）", included_count), ("BORDERLINE", "待审核（Borderline）", borderline_count), ("EXCLUDED", "排除（Excluded）", excluded_count)] %}
+      <tr>
+        <td>{{ label }}</td>
+        <td>{{ count }}</td>
+        <td>
+          {% for format_label, fmt in [("CSV", "csv"), ("RIS（EndNote）", "ris"), ("BibTeX", "bibtex")] %}
+            <a class="button" href="/api/v1/watches/{{ watch.id }}/papers/export?status={{ export_status }}&amp;format={{ fmt }}">{{ format_label }}</a>
+          {% endfor %}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
 
 {% if latest_plan %}
 {% set plan_json = latest_plan.plan_json or {} %}
 <div class="card">
-  <h2 style="margin-top:0">计划 v{{ latest_plan.version }} <span class="badge">{{ latest_plan.status }}</span></h2>
+  <h2 style="margin-top:0">计划 v{{ latest_plan.version }} <span class="badge">{{ latest_plan.status }}</span>
+    {% if watch.status != "ARCHIVED" %}
+    <a class="button" style="float:right;font-size:13px" href="/watches/{{ watch.id }}/plans/{{ latest_plan.version }}/edit">编辑计划</a>
+    {% endif %}
+  </h2>
   {% if plan_json %}
     <p><strong>{{ plan_json.get("topic", "") }}</strong></p>
     <p class="muted">{{ plan_json.get("summary", "") }}</p>
@@ -49,24 +139,72 @@
       <div class="muted">· {{ sample.get("title", "") }}</div>
     {% endfor %}
   {% endif %}
+  {% if watch.current_dataset_version_id and impact_preview %}
+    {% set preview_counts = impact_preview.get("counts", {}) %}
+    {% set rescreen = impact_preview.get("rescreen", {}) %}
+    <div class="notice">
+      <strong>计划变更影响预览</strong>
+      {% if impact_preview_fresh %}
+        <span class="badge">有效</span>
+      {% else %}
+        <span class="badge">已过期</span>
+      {% endif %}
+      <p>
+        当前文献库 {{ preview_counts.get("total", 0) }} 篇：自动结论 {{ preview_counts.get("auto", 0) }} 篇，人工结论 {{ preview_counts.get("human", 0) }} 篇。
+      </p>
+      <p>
+        重筛影响：可重筛 {{ rescreen.get("eligible", 0) }} 篇自动结论，保护 {{ rescreen.get("protected_human", 0) }} 篇人工结论；
+        预计 {{ rescreen.get("estimated_screening_calls", 0) }} 批 / ${{ rescreen.get("estimated_screening_usd", 0) }} / 约 {{ rescreen.get("estimated_screening_minutes", 0) }} 分钟。
+      </p>
+      <p class="muted">生成于 {{ impact_preview.get("generated_at")|local_time }}，有效至 {{ impact_preview.get("expires_at")|local_time }}。计划或文献库发生变化后需重新生成。</p>
+    </div>
+  {% elif watch.current_dataset_version_id and latest_plan.pilot_json and latest_plan.pilot_json.get("success") %}
+    <p class="muted">该主题已有文献库；修改计划并批准前，请先生成影响预览，选择如何应用新计划。</p>
+  {% endif %}
 </div>
 {% endif %}
+
+<h2>增量检查点</h2>
+<div class="card">
+  <p class="muted">每个来源查询独立记录高水位；下次增量从“高水位 − 重叠天数”开始，只筛选新论文或此前筛选失败/待处理的论文。人工结论永不自动覆盖。</p>
+  <table>
+    <thead><tr><th>来源</th><th>查询</th><th>高水位</th><th>重叠</th><th>最近成功</th><th>最近对账</th></tr></thead>
+    <tbody>
+      {% for checkpoint in checkpoints %}
+      <tr>
+        <td>{{ checkpoint.source }}</td>
+        <td><code>{{ checkpoint.query_hash[:12] }}</code></td>
+        <td>{{ checkpoint.high_watermark }}</td>
+        <td>{{ checkpoint.overlap_days }} 天</td>
+        <td>{{ checkpoint.last_success_at|local_time }}</td>
+        <td>{{ checkpoint.last_reconciled_at|local_time }}</td>
+      </tr>
+      {% else %}
+      <tr><td colspan="6" class="muted">还没有检查点；完成一次基线运行后自动建立。</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
 
 <h2>运行记录</h2>
 <div class="card">
   <table>
-    <thead><tr><th>时间</th><th>状态</th><th>候选</th><th>成本</th><th></th></tr></thead>
+    <thead><tr><th>时间</th><th>模式</th><th>触发</th><th>状态</th><th>本次候选</th><th>已知跳过</th><th>成本</th><th>摘要</th><th></th></tr></thead>
     <tbody>
       {% for run in runs %}
       <tr>
         <td>{{ run.created_at|local_time }}</td>
+        <td>{{ run.mode }}</td>
+        <td>{{ run.trigger_type }}</td>
         <td><span class="badge">{{ run.status }}</span></td>
         <td>{{ run_counts.get(run.id, 0) }}</td>
+        <td>{{ run_known.get(run.id, 0) }}</td>
         <td>${{ run.actual_cost_usd }} / ${{ run.budget_limit_usd }}</td>
+        <td>{% if digest_by_run.get(run.id) %}<a href="/digests/{{ digest_by_run.get(run.id).id }}">摘要</a>{% else %}—{% endif %}</td>
         <td><a href="/runs/{{ run.id }}">详情</a></td>
       </tr>
       {% else %}
-      <tr><td colspan="5" class="muted">还没有运行。</td></tr>
+      <tr><td colspan="9" class="muted">还没有运行。</td></tr>
       {% endfor %}
     </tbody>
   </table>

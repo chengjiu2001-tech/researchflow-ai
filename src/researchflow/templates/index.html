@@ -3,6 +3,19 @@
 {% block content %}
 <h1>研究主题</h1>
 <p class="muted">所有数据保存在本机 PostgreSQL；只保存元数据，不缓存也不公开分发全文。</p>
+<p><a class="button" href="/watches/new">新建主题</a></p>
+<div class="card">
+  <h2 style="margin-top:0">月度预算</h2>
+  {% if budget.get("enabled") %}
+    <p>月份 {{ budget.get("period", "") }} · 已花 ${{ budget.get("spent_usd", "0.00") }} · 预占 ${{ budget.get("reserved_usd", "0.00") }} · 可用 ${{ budget.get("available_usd", "0.00") }} / 上限 ${{ budget.get("limit_usd", "0.00") }}</p>
+    {% if budget.get("overage_usd", "0.00") != "0.00" %}
+      <div class="warning">已超出月度上限 ${{ budget.get("overage_usd") }}。</div>
+    {% endif %}
+  {% else %}
+    <p>未启用。</p>
+  {% endif %}
+  <p><a href="/settings">打开设置</a> · <a href="/notifications">查看通知</a></p>
+</div>
 <div class="card">
   <table>
     <thead><tr><th>名称</th><th>状态</th><th>来源</th><th>当前数据</th></tr></thead>
@@ -17,7 +30,7 @@
         </td>
       </tr>
       {% else %}
-      <tr><td colspan="4" class="muted">还没有主题。先通过 API 创建 Watch，例如 README 中的 curl 示例。</td></tr>
+      <tr><td colspan="4" class="muted">还没有主题。点击上方“新建主题”开始。</td></tr>
       {% endfor %}
     </tbody>
   </table>

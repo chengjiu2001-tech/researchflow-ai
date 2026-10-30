@@ -2,7 +2,10 @@
 {% block title %}{{ watch.name }} 论文 · ResearchFlow AI{% endblock %}
 {% block content %}
 <h1>{{ watch.name }} · 候选论文</h1>
-<p><a href="/watches/{{ watch.id }}">返回主题</a></p>
+<p>
+  <a href="/watches/{{ watch.id }}">返回主题</a> ·
+  <a href="/watches/{{ watch.id }}/review">Borderline 人工审核</a>
+</p>
 <form method="get">
   <select name="status">
     {% for option in ["ALL", "INCLUDED", "EXCLUDED", "BORDERLINE", "PENDING", "FAILED"] %}
@@ -12,6 +15,28 @@
   <input name="q" value="{{ q }}" maxlength="200" placeholder="按标题筛选">
   <button type="submit">筛选</button>
 </form>
+<p class="muted">
+  快速集合：
+  <a href="/watches/{{ watch.id }}/papers?status=INCLUDED">Included</a> ·
+  <a href="/watches/{{ watch.id }}/papers?status=BORDERLINE">Borderline</a> ·
+  <a href="/watches/{{ watch.id }}/papers?status=EXCLUDED">Excluded</a>
+</p>
+
+<div class="card">
+  <h2 style="margin-top:0">导出当前筛选</h2>
+  <p>
+    当前范围：<span class="badge">{{ status }}</span>
+    {% if q %}，标题包含“{{ q }}”{% endif %}。
+    导出包含全部匹配记录，不受页面 200 条显示限制，并使用当前实时人工审核状态。
+  </p>
+  <div>
+    {% for label, fmt in [("CSV", "csv"), ("RIS（EndNote）", "ris"), ("BibTeX", "bibtex")] %}
+      <a class="button" href="/api/v1/watches/{{ watch.id }}/papers/export?status={{ status }}&amp;format={{ fmt }}{% if q %}&amp;q={{ q|urlencode }}{% endif %}">{{ label }}</a>
+    {% endfor %}
+  </div>
+  <p class="muted">RIS 可直接在 EndNote 中导入；CSV 带 UTF-8 BOM，适合 Excel 与通用数据处理；BibTeX 适合 Zotero/LaTeX。</p>
+</div>
+
 <div class="card">
   <table>
     <thead><tr><th>标题</th><th>日期</th><th>来源</th><th>状态</th><th>作者</th></tr></thead>
@@ -33,5 +58,5 @@
     </tbody>
   </table>
 </div>
-<p class="muted">最多显示 200 条。当前 Phase 0–1 只展示元数据，不展示未抽取字段。DOI/arXiv 标识在数据集详情页显示。</p>
+<p class="muted">页面最多显示 200 条；导出不受此限制。人工审核改变的筛选状态会反映在实时导出中，但不会改写已发布的数据集快照。</p>
 {% endblock %}

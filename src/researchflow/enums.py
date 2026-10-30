@@ -58,6 +58,7 @@ class SourceRunStatus(StrEnum):
     SUCCEEDED = "SUCCEEDED"
     PARTIAL = "PARTIAL"
     FAILED = "FAILED"
+    SKIPPED = "SKIPPED"
 
 
 class ScreeningStatus(StrEnum):
@@ -134,3 +135,16 @@ class JobStatus(StrEnum):
     RUNNING = "RUNNING"
     SUCCEEDED = "SUCCEEDED"
     FAILED = "FAILED"
+
+
+class NotificationKind(StrEnum):
+    RUN_DIGEST = "RUN_DIGEST"
+    BUDGET_ALERT = "BUDGET_ALERT"
+
+
+class NotificationStatus(StrEnum):
+    PENDING = "PENDING"
+    SENDING = "SENDING"
+    SENT = "SENT"
+    FAILED = "FAILED"
+    SKIPPED = "SKIPPED"

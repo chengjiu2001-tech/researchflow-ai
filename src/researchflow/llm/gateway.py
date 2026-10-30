@@ -157,9 +157,8 @@ class DeepSeekGateway:
             "response_format": {"type": "json_object"},
             "temperature": temperature,
             "max_tokens": max_tokens,
+            "thinking": {"type": "enabled" if thinking else "disabled"},
         }
-        if thinking:
-            payload["thinking"] = {"type": "enabled"}
 
         endpoint = f"{self.settings.deepseek_base_url.rstrip('/')}/chat/completions"
         headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}

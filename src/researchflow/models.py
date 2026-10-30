@@ -1,13 +1,17 @@
 import uuid
 from datetime import UTC, date, datetime
+from decimal import Decimal
 
 from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
     Date,
     DateTime,
     ForeignKey,
     Index,
     Integer,
     Numeric,
+    SmallInteger,
     String,
     Text,
     UniqueConstraint,
@@ -328,6 +332,31 @@ class RunStage(UUIDPkMixin, Base):
     error_detail: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
+class SourceCheckpoint(UUIDPkMixin, TimestampMixin, Base):
+    __tablename__ = "source_checkpoints"
+    __table_args__ = (
+        UniqueConstraint(
+            "watch_id", "source", "query_hash", name="uq_source_checkpoints_query"
+        ),
+        Index("ix_source_checkpoints_watch_id", "watch_id"),
+    )
+
+    watch_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("watches.id"), nullable=False)
+    source: Mapped[str] = mapped_column(String(32), nullable=False)
+    query_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    plan_version_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("plan_versions.id"), nullable=False
+    )
+    high_watermark: Mapped[date] = mapped_column(Date, nullable=False)
+    overlap_days: Mapped[int] = mapped_column(Integer, default=14, nullable=False)
+    last_success_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_reconciled_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+
 class RunSource(UUIDPkMixin, Base):
     __tablename__ = "run_sources"
     __table_args__ = (
@@ -344,6 +373,7 @@ class RunSource(UUIDPkMixin, Base):
     )
     records_seen: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     records_new: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    records_known: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     coverage_gap_json: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, nullable=False
@@ -564,4 +594,90 @@ class Job(UUIDPkMixin, Base):
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, nullable=False
+    )
+
+
+class AppSettings(TimestampMixin, Base):
+    __tablename__ = "app_settings"
+    __table_args__ = (CheckConstraint("id = 1", name="ck_app_settings_singleton"),)
+
+    id: Mapped[int] = mapped_column(SmallInteger, primary_key=True, autoincrement=False)
+    monthly_budget_enabled: Mapped[bool] = mapped_column(
+        Boolean, default=True, nullable=False
+    )
+    monthly_budget_usd: Mapped[Decimal] = mapped_column(
+        Numeric(12, 2), default=Decimal("30.00"), nullable=False
+    )
+    email_recipients_json: Mapped[list] = mapped_column(
+        JSONB, default=list, nullable=False
+    )
+    digest_email_enabled: Mapped[bool] = mapped_column(
+        Boolean, default=True, nullable=False
+    )
+    failure_alerts_enabled: Mapped[bool] = mapped_column(
+        Boolean, default=True, nullable=False
+    )
+    budget_alerts_enabled: Mapped[bool] = mapped_column(
+        Boolean, default=True, nullable=False
+    )
+    notifications_started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+    last_test_email_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+
+class Digest(UUIDPkMixin, Base):
+    __tablename__ = "digests"
+    __table_args__ = (
+        UniqueConstraint("run_id", name="uq_digests_run_id"),
+        Index("ix_digests_watch_created", "watch_id", "created_at"),
+    )
+
+    watch_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("watches.id"), nullable=False
+    )
+    run_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("runs.id"), nullable=False)
+    dataset_version_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("dataset_versions.id"), nullable=True
+    )
+    content_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+
+
+class Notification(UUIDPkMixin, TimestampMixin, Base):
+    __tablename__ = "notifications"
+    __table_args__ = (
+        UniqueConstraint("event_key", name="uq_notifications_event_key"),
+        UniqueConstraint("digest_id", name="uq_notifications_digest_id"),
+        Index("ix_notifications_status_created", "status", "created_at"),
+        Index("ix_notifications_run_id", "run_id"),
+        Index("ix_notifications_created_at", "created_at"),
+    )
+
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    event_key: Mapped[str] = mapped_column(String(300), nullable=False)
+    watch_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("watches.id"), nullable=True
+    )
+    run_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("runs.id"), nullable=True
+    )
+    digest_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("digests.id"), nullable=True
+    )
+    recipients_json: Mapped[list] = mapped_column(JSONB, nullable=False)
+    subject: Mapped[str] = mapped_column(String(500), nullable=False)
+    body_text: Mapped[str] = mapped_column(Text, nullable=False)
+    body_html: Mapped[str] = mapped_column(Text, nullable=False)
+    attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    skip_reason: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    metadata_json: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+    sent_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
     )

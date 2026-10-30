@@ -28,6 +28,7 @@ class IngestResult:
     paper: Paper
     created_paper: bool
     created_watch_paper: bool
+    watch_paper: WatchPaper
 
 
 async def _identifier_paper(session: AsyncSession, namespace: str, identifier: str) -> Paper | None:
@@ -222,17 +223,17 @@ async def ingest_source_paper(
     )
     created_watch_paper = watch_paper is None
     if watch_paper is None:
-        session.add(
-            WatchPaper(
-                watch_id=watch_id,
-                paper_id=paper.id,
-                inclusion_status=ScreeningStatus.PENDING.value,
-            )
+        watch_paper = WatchPaper(
+            watch_id=watch_id,
+            paper_id=paper.id,
+            inclusion_status=ScreeningStatus.PENDING.value,
         )
+        session.add(watch_paper)
 
     await session.flush()
     return IngestResult(
         paper=paper,
         created_paper=created_paper,
         created_watch_paper=created_watch_paper,
+        watch_paper=watch_paper,
     )

@@ -1,0 +1,18 @@
+ResearchFlow AI 月度预算提醒
+
+月份：{{ period }}
+触发阈值：{{ threshold }}%
+上限：${{ budget.limit_usd }}
+已花：${{ budget.spent_usd }}
+预占：${{ budget.reserved_usd }}
+占用：${{ budget.committed_usd }}
+可用：${{ budget.available_usd }}
+{% if threshold == 100 %}
+新的付费计划/付费运行已被阻止。0 预算运行与 FUTURE_ONLY 计划批准不受影响；已排队或正在运行的 Run 可以继续。
+{% else %}
+预算尚未耗尽，但请留意后续付费工作。
+{% endif %}
+
+设置页：{{ settings_url }}
+
+本邮件由 ResearchFlow AI 自动发送；金额为生成时的快照。

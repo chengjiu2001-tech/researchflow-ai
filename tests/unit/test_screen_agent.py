@@ -139,6 +139,17 @@ async def test_screen_agent_translates_a_gateway_validation_error_with_the_paid_
 
 
 @pytest.mark.asyncio
+async def test_screen_agent_disables_thinking_and_reserves_output_headroom():
+    records = [ScreeningRecord(record_id="a", title="A", abstract="abstract a")]
+    gateway = FakeScreenGateway(ScreeningBatchResult(decisions=[decision("a")]))
+
+    await ScreenAgent(gateway).screen_batch(plan(), records)
+
+    assert gateway.kwargs["thinking"] is False
+    assert gateway.kwargs["max_tokens"] == 6000
+
+
+@pytest.mark.asyncio
 async def test_screen_agent_returns_exact_decisions():
     records = [
         ScreeningRecord(record_id="a", title="A", abstract="abstract a"),

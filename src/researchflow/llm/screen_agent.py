@@ -85,7 +85,7 @@ class ScreenAgent:
                 response_model=ScreeningBatchResult,
                 thinking=False,
                 temperature=0,
-                max_tokens=2000,
+                max_tokens=6000,
             )
         except LLMValidationError as exc:
             raise ScreeningValidationError(

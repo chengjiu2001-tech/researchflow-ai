@@ -210,3 +210,59 @@ async def test_run_worker_calls_before_claim_each_iteration(db_factory):
         await run_worker(db_factory, {}, idle_sleep=0, before_claim=before_claim)
 
     assert calls == 3
+
+
+@pytest.mark.asyncio
+async def test_claim_job_prefers_available_send_email_over_run_job(db_factory):
+    now = utcnow()
+    async with db_factory() as session:
+        run_job = Job(
+            kind="execute_baseline",
+            payload={"run_id": "run"},
+            available_at=now - timedelta(minutes=2),
+            created_at=now - timedelta(minutes=3),
+        )
+        email_job = Job(
+            kind="send_email",
+            payload={"notification_id": "notification"},
+            available_at=now,
+            created_at=now,
+        )
+        session.add_all([run_job, email_job])
+        await session.commit()
+        email_job_id = email_job.id
+
+    async with db_factory() as session:
+        claimed = await claim_job(session, worker_id="test")
+
+    assert claimed is not None
+    assert claimed.id == email_job_id
+    assert claimed.kind == "send_email"
+
+
+@pytest.mark.asyncio
+async def test_claim_job_does_not_preempt_send_email_backoff(db_factory):
+    now = utcnow()
+    async with db_factory() as session:
+        run_job = Job(
+            kind="execute_baseline",
+            payload={"run_id": "run"},
+            available_at=now - timedelta(minutes=2),
+            created_at=now - timedelta(minutes=3),
+        )
+        email_job = Job(
+            kind="send_email",
+            payload={"notification_id": "notification"},
+            available_at=now + timedelta(minutes=5),
+            created_at=now - timedelta(minutes=4),
+        )
+        session.add_all([run_job, email_job])
+        await session.commit()
+        run_job_id = run_job.id
+
+    async with db_factory() as session:
+        claimed = await claim_job(session, worker_id="test")
+
+    assert claimed is not None
+    assert claimed.id == run_job_id
+    assert claimed.kind == "execute_baseline"

@@ -1,0 +1,63 @@
+{% extends "base.html" %}
+{% block title %}编辑计划 v{{ plan.version }} · ResearchFlow AI{% endblock %}
+{% block content %}
+<h1>编辑计划 v{{ plan.version }}</h1>
+<p class="muted">
+  <a href="/watches/{{ watch.id }}">{{ watch.name }}</a> ·
+  保存后将创建 <strong>v{{ next_version }}</strong> 新版本，原版本不变。
+  {% if is_active %}当前 v{{ plan.version }} 会继续生效，直到新版本重新通过 Pilot 并被批准。{% else %}新版本需要进行 Pilot 并重新批准。{% endif %}
+</p>
+
+{% if errors %}
+<div class="warning error">
+  <strong>计划内容未保存，请检查：</strong>
+  <ul>
+    {% for error in errors %}<li>{{ error }}</li>{% endfor %}
+  </ul>
+</div>
+{% endif %}
+
+<form method="post" action="/watches/{{ watch.id }}/plans/{{ plan.version }}/edit">
+  <div class="card">
+    <h2 style="margin-top:0">主题与范围</h2>
+    <p><label>主题<br><input name="topic" value="{{ form.topic }}" size="70" maxlength="300" required></label></p>
+    <p><label>摘要<br><textarea name="summary" rows="3" cols="80">{{ form.summary }}</textarea></label></p>
+    <p><label>概念（每行一个）<br><textarea name="concepts" rows="4" cols="60">{{ form.concepts }}</textarea></label></p>
+    <p>
+      <label>起始日期 <input type="date" name="time_from" value="{{ form.time_from }}"></label>
+      <label>截止日期（留空表示持续更新） <input type="date" name="time_to" value="{{ form.time_to }}"></label>
+    </p>
+    <p class="muted">检索来源由主题设置固定：{{ watch.sources|join(", ") }}。如需更换来源，请新建主题。</p>
+  </div>
+
+  <div class="card">
+    <h2 style="margin-top:0">检索查询</h2>
+    {% for source in watch.sources %}
+    <p>
+      <label>{{ source_labels.get(source, source) }} 查询<br>
+        <textarea name="query_{{ source }}" rows="3" cols="90" required>{{ form.queries.get(source, "") }}</textarea>
+      </label>
+    </p>
+    {% endfor %}
+    <p class="muted">查询需使用对应来源的语法；OpenAlex 不要使用 arXiv 的 <code>all:</code> 前缀，arXiv 查询必须带字段前缀。</p>
+  </div>
+
+  <div class="card">
+    <h2 style="margin-top:0">纳排标准</h2>
+    <p><label>纳入标准（每行一条）<br><textarea name="inclusion_rules" rows="5" cols="80">{{ form.inclusion_rules }}</textarea></label></p>
+    <p><label>排除标准（每行一条）<br><textarea name="exclusion_rules" rows="5" cols="80">{{ form.exclusion_rules }}</textarea></label></p>
+  </div>
+
+  <div class="card">
+    <h2 style="margin-top:0">字段定义</h2>
+    <details>
+      <summary>高级：以 JSON 编辑抽取字段</summary>
+      <p class="muted">每项包含 key、label、type（string / string_list / url / number / boolean / date）、required、source_scope（ABSTRACT / FULL_TEXT / EITHER）。</p>
+      <textarea name="field_schema_json" rows="16" cols="100" spellcheck="false">{{ form.field_schema_json }}</textarea>
+    </details>
+  </div>
+
+  <button type="submit" class="primary">保存为新计划版本</button>
+  <a class="button" href="/watches/{{ watch.id }}">取消</a>
+</form>
+{% endblock %}

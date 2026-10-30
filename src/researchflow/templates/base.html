@@ -23,9 +23,14 @@
     button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
     button:disabled { opacity: .5; cursor: not-allowed; }
     a { color: var(--accent); }
-    input, select { padding: 7px 9px; border: 1px solid var(--line); border-radius: 7px; background: #fff; }
+    a.button { display: inline-block; border: 1px solid var(--line); background: #fff; border-radius: 7px; padding: 7px 12px; margin: 2px 6px 2px 0; text-decoration: none; font-size: 14px; }
+    a.button:hover { border-color: var(--accent); }
+    input, select, textarea { padding: 7px 9px; border: 1px solid var(--line); border-radius: 7px; background: #fff; font: inherit; }
     .warning { border-left: 4px solid #c47b00; background: #fff8e8; padding: 10px 12px; margin: 8px 0; }
+    .notice { border-left: 4px solid #2e7d32; background: #eef8ef; padding: 10px 12px; margin: 8px 0; }
     .error { color: #a01818; }
+    .table-wrap { overflow-x: auto; }
+    details summary { cursor: pointer; }
     .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px; }
     code { font-size: 12px; }
   </style>
@@ -35,6 +40,9 @@
       actionButtons().forEach((button) => {
         button.addEventListener("click", async () => {
           if (button.disabled) {
+            return;
+          }
+          if (button.dataset.confirm && !window.confirm(button.dataset.confirm)) {
             return;
           }
           const buttons = actionButtons();
@@ -56,7 +64,7 @@
             let message = await response.text();
             try {
               const payload = JSON.parse(message);
-              message = payload.code || payload.detail || message;
+              message = payload.message || payload.code || payload.detail || message;
               if (typeof message !== "string") {
                 message = JSON.stringify(message);
               }
@@ -73,7 +81,12 @@
   </script>
 </head>
 <body>
-  <nav><a href="/">ResearchFlow AI</a> <span class="muted" style="margin-left:12px">Phase 0–1 候选库</span></nav>
+  <nav>
+    <a href="/">ResearchFlow AI</a>
+    <span class="muted" style="margin-left:12px">候选库 · 人工审核 · 导出</span>
+    <span style="margin-left:18px"><a href="/notifications">通知</a></span>
+    <span style="margin-left:12px"><a href="/settings">设置</a></span>
+  </nav>
   <main>{% block content %}{% endblock %}</main>
 </body>
 </html>

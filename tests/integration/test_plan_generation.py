@@ -6,7 +6,7 @@ from sqlalchemy import select
 from researchflow.enums import PlanStatus, WatchStatus
 from researchflow.llm.gateway import LLMResult, LLMUsage, LLMValidationError
 from researchflow.llm.plan_agent import PLAN_PROMPT_VERSION, PLAN_SYSTEM
-from researchflow.models import ModelCall, PlanVersion, Watch
+from researchflow.models import Job, ModelCall, PlanVersion, Watch
 from researchflow.services.compiler import (
     FieldSpec,
     PlanDraft,
@@ -335,3 +335,20 @@ async def test_plan_validation_error_ledger_failure_keeps_original_error(
     assert stored is not None
     assert stored.status == PlanStatus.DRAFT.value
     assert stored.plan_json == {}
+
+
+@pytest.mark.asyncio
+async def test_plan_request_creates_plan_and_worker_job_atomically(db_session):
+    watch = await make_watch(db_session)
+
+    plan = await create_plan_request(db_session, watch.id)
+
+    job = await db_session.scalar(
+        select(Job).where(
+            Job.kind == "generate_plan",
+            Job.payload["plan_version_id"].astext == str(plan.id),
+        )
+    )
+    assert job is not None
+    assert job.status == "PENDING"
+    assert job.payload == {"plan_version_id": str(plan.id)}
