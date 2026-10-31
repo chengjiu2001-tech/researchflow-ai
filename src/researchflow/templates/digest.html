@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_ui.html" import status_badge, stat, empty_state, budget_meter %}
 {% set watch_info = content.get("watch", {}) %}
 {% set run_info = content.get("run", {}) %}
 {% set counts = content.get("counts", {}) %}
@@ -6,35 +7,66 @@
 {% set budget = content.get("budget", {}) %}
 {% block title %}检查摘要 · {{ watch_info.get("name", "ResearchFlow AI") }}{% endblock %}
 {% block content %}
-<h1>{{ watch_info.get("name", "") }} · 检查摘要</h1>
-<p class="muted">{{ watch_info.get("question", "") }}</p>
-<p>
-  <span class="badge">{{ run_info.get("status", "") }}</span>
-  模式 {{ run_info.get("mode", "") }} · 触发 {{ run_info.get("trigger_type", "") }}
-  · 完成 {{ run_info.get("finished_at")|local_time }}
-  · 成本 ${{ run_info.get("actual_cost_usd", "") }} / 预算 ${{ run_info.get("budget_limit_usd", "") }}
-</p>
-<p class="muted">摘要生成于 {{ digest.created_at|local_time }}；只含元数据，不含全文。</p>
-<p>
-  <a class="button" href="{{ links.get("watch", "/") }}">回到主题</a>
-  <a class="button" href="{{ links.get("run", "/") }}">Run 详情</a>
-  <a class="button" href="{{ links.get("review", "/") }}">Borderline 审核</a>
-  <a class="button" href="{{ links.get("papers", "/") }}">候选论文与导出</a>
-  {% if links.get("dataset") %}<a class="button" href="{{ links.get("dataset") }}">候选数据集</a>{% endif %}
-  <a class="button" href="{{ links.get("settings", "/settings") }}">设置</a>
-</p>
+<section class="page-head">
+  <div style="min-width: 0">
+    <div class="breadcrumbs">
+      <a href="/">研究主题</a><span class="sep">/</span>
+      {% if links.get("watch") %}<a href="{{ links.get("watch") }}">{{ watch_info.get("name", "") }}</a><span class="sep">/</span>{% endif %}
+      <span>检查摘要</span>
+    </div>
+    <h1>{{ watch_info.get("name", "") }} · 检查摘要</h1>
+    <p class="lede">{{ watch_info.get("question", "") }}</p>
+    <div class="meta-row">
+      {{ status_badge(run_info.get("status", "")) }}
+      <span class="raw-status">{{ run_info.get("status", "") }}</span>
+      <span class="sep">·</span>
+      <span class="chip">{{ run_info.get("mode", "")|mode_label }}</span>
+      <span class="chip">{{ run_info.get("trigger_type", "")|trigger_label }}</span>
+      <span class="sep">·</span>
+      <span>完成 {{ run_info.get("finished_at")|local_time }}</span>
+      <span class="sep">·</span>
+      <span>成本 ${{ run_info.get("actual_cost_usd", "") }} / 预算 ${{ run_info.get("budget_limit_usd", "") }}</span>
+    </div>
+    <p class="muted small" style="margin-top: 9px">摘要生成于 {{ digest.created_at|local_time }}；只含元数据，不含全文。</p>
+  </div>
+</section>
 
 <div class="card">
-  <h2 style="margin-top:0">本次计数</h2>
-  <div class="grid">
-    {% for key, label in [("candidates", "候选"), ("included", "纳入"), ("borderline", "待审核"), ("excluded", "排除"), ("failed", "失败"), ("pending", "待处理"), ("known_skipped", "已知跳过")] %}
-      <div><strong>{{ counts.get(key, 0) }}</strong><div class="muted">{{ label }}</div></div>
-    {% endfor %}
+  <div class="button-row">
+    <a class="button" href="{{ links.get("watch", "/") }}">回到主题</a>
+    <a class="button" href="{{ links.get("run", "/") }}">Run 详情</a>
+    <a class="button" href="{{ links.get("review", "/") }}">Borderline 审核</a>
+    <a class="button" href="{{ links.get("papers", "/") }}">候选论文与导出</a>
+    {% if links.get("dataset") %}<a class="button" href="{{ links.get("dataset") }}">候选数据集</a>{% endif %}
+    <a class="button ghost" href="{{ links.get("settings", "/settings") }}">设置</a>
   </div>
 </div>
 
 <div class="card">
-  <h2 style="margin-top:0">本次纳入 / 待审核论文</h2>
+  <div class="card-header">
+    <div>
+      <h2>本次计数</h2>
+      <p class="sub">本轮 Run 的纳入、待审核与排除结果。</p>
+    </div>
+  </div>
+  <div class="stat-grid">
+    {{ stat("候选", counts.get("candidates", 0), "去重后进入筛选", "accent") }}
+    {{ stat("纳入", counts.get("included", 0), "本次新增纳入", "ok") }}
+    {{ stat("待审核", counts.get("borderline", 0), "需要人工判断", "warn") }}
+    {{ stat("排除", counts.get("excluded", 0), "自动排除", "") }}
+    {{ stat("失败 / 待处理", (counts.get("failed", 0)) ~ " / " ~ (counts.get("pending", 0)), "筛选异常与未完成", "danger" if counts.get("failed", 0) else "") }}
+    {{ stat("已知跳过", counts.get("known_skipped", 0), "已有结论，不重复筛选", "") }}
+  </div>
+</div>
+
+<div class="card">
+  <div class="card-header">
+    <div>
+      <h2>本次纳入 / 待审核论文</h2>
+      <p class="sub">只展示需要关注的新增结果；完整集合请到候选论文页导出。</p>
+    </div>
+    {% if links.get("papers") %}<a class="button small" href="{{ links.get("papers") }}">查看全部</a>{% endif %}
+  </div>
   {% if papers %}
   <div class="table-wrap">
     <table>
@@ -42,52 +74,67 @@
       <tbody>
         {% for paper in papers %}
         <tr>
-          <td>{{ paper.get("title", "") }}</td>
-          <td>{{ paper.get("authors_text", "") }}</td>
-          <td>{{ paper.get("publication_date") or "—" }}</td>
+          <td class="table-title" style="min-width: 220px">{{ paper.get("title", "") }}</td>
+          <td class="muted">{{ paper.get("authors_text", "") }}</td>
+          <td class="tight">{{ paper.get("publication_date") or "—" }}</td>
           <td>{{ paper.get("venue") or "—" }}</td>
-          <td>
+          <td style="min-width: 190px">
             {% if paper.get("doi") %}<div>DOI {{ paper.get("doi") }}{% if paper.get("doi_url") %} · <a href="{{ paper.get("doi_url") }}" rel="noreferrer">打开</a>{% endif %}</div>{% endif %}
             {% if paper.get("arxiv_id") %}<div>arXiv {{ paper.get("arxiv_id") }}{% if paper.get("arxiv_url") %} · <a href="{{ paper.get("arxiv_url") }}" rel="noreferrer">打开</a>{% endif %}</div>{% endif %}
             {% if paper.get("link_url") %}<div><a href="{{ paper.get("link_url") }}" rel="noreferrer">原文链接</a></div>{% endif %}
           </td>
-          <td>{{ paper.get("effective_status", "") }}</td>
-          <td>{{ paper.get("rationale") or "—" }}</td>
-          <td>{{ paper.get("confidence_band") or "—" }}</td>
+          <td>{{ status_badge(paper.get("effective_status", "")) }}</td>
+          <td class="muted">{{ paper.get("rationale") or "—" }}</td>
+          <td class="tight">{{ paper.get("confidence_band") or "—" }}</td>
         </tr>
         {% endfor %}
       </tbody>
     </table>
   </div>
   {% else %}
-  <p class="muted">本次没有新纳入或待审核论文。</p>
+    {{ empty_state("本次没有新纳入或待审核论文", "下一轮检查仍会继续；可随时在候选论文页查看实时集合。", "✓") }}
   {% endif %}
 </div>
 
 <div class="card">
-  <h2 style="margin-top:0">逐来源状态</h2>
-  <table>
-    <thead><tr><th>来源</th><th>状态</th><th>读取</th><th>新增</th><th>已知跳过</th><th>覆盖缺口</th></tr></thead>
-    <tbody>
-      {% for source in content.get("sources", []) %}
-      {% set gap = source.get("coverage_gap") or {} %}
-      <tr>
-        <td>{{ source.get("source", "") }}</td>
-        <td><span class="badge">{{ source.get("status", "") }}</span></td>
-        <td>{{ source.get("records_seen", 0) }}</td>
-        <td>{{ source.get("records_new", 0) }}</td>
-        <td>{{ source.get("records_known", 0) }}</td>
-        <td>{{ gap.get("reason") or "" }}{% if gap.get("reason") and gap.get("error") %} · {% endif %}{{ gap.get("error") or "" }}</td>
-      </tr>
-      {% else %}
-      <tr><td colspan="6" class="muted">没有来源记录。</td></tr>
-      {% endfor %}
-    </tbody>
-  </table>
+  <div class="card-header">
+    <div>
+      <h2>逐来源状态</h2>
+      <p class="sub">读取窗口与覆盖缺口会记录在摘要中，便于复核数据完整性。</p>
+    </div>
+  </div>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>来源</th><th>状态</th><th class="num">读取</th><th class="num">新增</th><th class="num">已知跳过</th><th>覆盖缺口</th></tr></thead>
+      <tbody>
+        {% for source in content.get("sources", []) %}
+        {% set gap = source.get("coverage_gap") or {} %}
+        <tr>
+          <td>
+            <span class="chip source">{{ SOURCE_LABELS.get(source.get("source", ""), source.get("source", "")) }}</span>
+            <span class="raw-status">{{ source.get("source", "") }}</span>
+          </td>
+          <td>{{ status_badge(source.get("status", "")) }}</td>
+          <td class="num">{{ source.get("records_seen", 0) }}</td>
+          <td class="num">{{ source.get("records_new", 0) }}</td>
+          <td class="num">{{ source.get("records_known", 0) }}</td>
+          <td class="muted">{{ gap.get("reason") or "" }}{% if gap.get("reason") and gap.get("error") %} · {% endif %}{{ gap.get("error") or "" }}</td>
+        </tr>
+        {% else %}
+        <tr class="empty-row"><td colspan="6">没有来源记录。</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
 </div>
 
 <div class="card">
-  <h2 style="margin-top:0">警告</h2>
+  <div class="card-header">
+    <div>
+      <h2>警告</h2>
+      <p class="sub">这些信号不会阻止摘要生成，但可能影响本轮结果的完整性。</p>
+    </div>
+  </div>
   {% for warning in run_info.get("warnings") or [] %}
     <div class="warning"><code>{{ warning.get("code", "") }}</code> {{ warning.get("message", "") }}</div>
   {% else %}
@@ -96,9 +143,20 @@
 </div>
 
 <div class="card">
-  <h2 style="margin-top:0">生成时月度预算快照</h2>
-  {% if not budget.get("enabled") %}<div class="warning">生成时月度预算未启用；金额仍按同一公式保留用于审计。</div>{% endif %}
-  <p>月份 {{ budget.get("period", "") }} · 已花 ${{ budget.get("spent_usd", "0.00") }} · 预占 ${{ budget.get("reserved_usd", "0.00") }} · 占用 ${{ budget.get("committed_usd", "0.00") }} · 可用 ${{ budget.get("available_usd", "0.00") }} / 上限 ${{ budget.get("limit_usd", "0.00") }}</p>
-  <p class="muted">这是摘要生成时的快照，不随后续消费变化。</p>
+  <div class="card-header">
+    <div>
+      <h2>生成时月度预算快照</h2>
+      <p class="sub">这是摘要生成时的快照，不随后续消费变化。</p>
+    </div>
+  </div>
+  {% if not budget.get("enabled") %}
+    <div class="warning">生成时月度预算未启用；金额仍按同一公式保留用于审计。</div>
+  {% endif %}
+  {{ budget_meter(budget) }}
+  <div class="kv-grid" style="margin-top: 14px">
+    <div class="kv"><div class="kv-label">月份</div><div class="kv-value">{{ budget.get("period", "") }}</div></div>
+    <div class="kv"><div class="kv-label">已花</div><div class="kv-value">${{ budget.get("spent_usd", "0.00") }}</div></div>
+    <div class="kv"><div class="kv-label">占用</div><div class="kv-value">${{ budget.get("committed_usd", "0.00") }} / ${{ budget.get("limit_usd", "0.00") }}</div></div>
+  </div>
 </div>
 {% endblock %}

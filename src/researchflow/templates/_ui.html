@@ -1,0 +1,38 @@
+{% macro status_badge(value) -%}
+<span class="badge {{ value|status_tone }}" title="{{ value }}">{{ value|status_label }}</span>
+{%- endmacro %}
+
+{% macro stat(label, value, hint="", tone="") -%}
+<div class="stat{% if tone %} {{ tone }}{% endif %}">
+  <div class="stat-label">{{ label }}</div>
+  <div class="stat-value">{{ value }}</div>
+  {% if hint %}<div class="stat-hint">{{ hint }}</div>{% endif %}
+</div>
+{%- endmacro %}
+
+{% macro empty_state(message, hint="", icon="∅") -%}
+<div class="empty-state">
+  <div class="empty-icon" aria-hidden="true">{{ icon }}</div>
+  <p><strong>{{ message }}</strong></p>
+  {% if hint %}<p class="muted">{{ hint }}</p>{% endif %}
+</div>
+{%- endmacro %}
+
+{% macro budget_meter(budget, show_committed=True) -%}
+{% set pct = budget|budget_percent %}
+{% set over = budget.get("overage_usd", "0.00") != "0.00" %}
+{% set tone = "danger" if over else ("warn" if pct >= 80 else "") %}
+<div class="meter">
+  <div class="meter-head">
+    <strong>已占用 {{ pct }}%</strong>
+    <span>可用 ${{ budget.get("available_usd", "0.00") }}</span>
+  </div>
+  <div class="meter-track" role="img" aria-label="月度预算已占用 {{ pct }}%">
+    <div class="meter-fill {{ tone }}" style="width: {{ pct }}%"></div>
+  </div>
+  <div class="meter-foot">
+    <span>已花 ${{ budget.get("spent_usd", "0.00") }}{% if show_committed %} · 预占 ${{ budget.get("reserved_usd", "0.00") }}{% endif %}</span>
+    <span>上限 ${{ budget.get("limit_usd", "0.00") }}</span>
+  </div>
+</div>
+{%- endmacro %}

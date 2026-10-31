@@ -1,62 +1,99 @@
 {% extends "base.html" %}
+{% from "_ui.html" import status_badge, stat, empty_state %}
 {% block title %}{{ watch.name }} 论文 · ResearchFlow AI{% endblock %}
 {% block content %}
-<h1>{{ watch.name }} · 候选论文</h1>
-<p>
-  <a href="/watches/{{ watch.id }}">返回主题</a> ·
-  <a href="/watches/{{ watch.id }}/review">Borderline 人工审核</a>
-</p>
-<form method="get">
-  <select name="status">
-    {% for option in ["ALL", "INCLUDED", "EXCLUDED", "BORDERLINE", "PENDING", "FAILED"] %}
-      <option value="{{ option }}" {% if status == option %}selected{% endif %}>{{ option }}</option>
-    {% endfor %}
-  </select>
-  <input name="q" value="{{ q }}" maxlength="200" placeholder="按标题筛选">
-  <button type="submit">筛选</button>
+<section class="page-head">
+  <div style="min-width: 0">
+    <div class="breadcrumbs">
+      <a href="/">研究主题</a><span class="sep">/</span>
+      <a href="/watches/{{ watch.id }}">{{ watch.name }}</a><span class="sep">/</span>
+      <span>候选论文</span>
+    </div>
+    <h1>{{ watch.name }} · 候选论文</h1>
+    <p class="lede">浏览、筛选并导出当前实时文献集合。人工审核会即时改变这里的归属，但不会改写已发布的数据集快照。</p>
+    <div class="meta-row">
+      <a href="/watches/{{ watch.id }}">返回主题</a>
+      <span class="sep">·</span>
+      <a href="/watches/{{ watch.id }}/review">Borderline 人工审核</a>
+    </div>
+  </div>
+</section>
+
+<div class="stat-grid">
+  {{ stat("论文总数", library_total, "实时文献库", "accent") }}
+  {{ stat("纳入", status_counts.get("INCLUDED", 0), "Included", "ok") }}
+  {{ stat("待审核", status_counts.get("BORDERLINE", 0), "Borderline", "warn") }}
+  {{ stat("排除", status_counts.get("EXCLUDED", 0), "Excluded", "") }}
+  {{ stat("失败 / 待处理", status_counts.get("FAILED", 0) ~ " / " ~ status_counts.get("PENDING", 0), "筛选状态", "danger" if status_counts.get("FAILED", 0) else "") }}
+</div>
+
+<form method="get" class="filter-bar" role="search">
+  <label class="field-inline">状态
+    <select name="status">
+      {% for option in ["ALL", "INCLUDED", "EXCLUDED", "BORDERLINE", "PENDING", "FAILED"] %}
+        <option value="{{ option }}" {% if status == option %}selected{% endif %}>{% if option == "ALL" %}全部{% else %}{{ option|status_label }}{% endif %}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <label class="field-inline grow">标题关键词
+    <input name="q" value="{{ q }}" maxlength="200" placeholder="按标题筛选，例如：agent memory">
+  </label>
+  <button type="submit" class="primary">筛选</button>
+  <a class="button" href="/watches/{{ watch.id }}/papers">重置</a>
 </form>
-<p class="muted">
-  快速集合：
-  <a href="/watches/{{ watch.id }}/papers?status=INCLUDED">Included</a> ·
-  <a href="/watches/{{ watch.id }}/papers?status=BORDERLINE">Borderline</a> ·
-  <a href="/watches/{{ watch.id }}/papers?status=EXCLUDED">Excluded</a>
-</p>
 
 <div class="card">
-  <h2 style="margin-top:0">导出当前筛选</h2>
-  <p>
-    当前范围：<span class="badge">{{ status }}</span>
-    {% if q %}，标题包含“{{ q }}”{% endif %}。
-    导出包含全部匹配记录，不受页面 200 条显示限制，并使用当前实时人工审核状态。
-  </p>
-  <div>
+  <div class="card-header">
+    <div>
+      <h2>导出当前筛选</h2>
+      <p class="sub">
+        当前范围：{{ status_badge(status) }}
+        {% if q %}<span class="chip">标题包含“{{ q }}”</span>{% endif %}
+      </p>
+    </div>
+  </div>
+  <p class="muted small">导出包含全部匹配记录，不受页面 200 条显示限制，并使用当前实时人工审核状态。</p>
+  <div class="button-row">
     {% for label, fmt in [("CSV", "csv"), ("RIS（EndNote）", "ris"), ("BibTeX", "bibtex")] %}
       <a class="button" href="/api/v1/watches/{{ watch.id }}/papers/export?status={{ status }}&amp;format={{ fmt }}{% if q %}&amp;q={{ q|urlencode }}{% endif %}">{{ label }}</a>
     {% endfor %}
   </div>
-  <p class="muted">RIS 可直接在 EndNote 中导入；CSV 带 UTF-8 BOM，适合 Excel 与通用数据处理；BibTeX 适合 Zotero/LaTeX。</p>
+  <p class="muted small" style="margin-top: 10px">RIS 可直接在 EndNote 中导入；CSV 带 UTF-8 BOM，适合 Excel 与通用数据处理；BibTeX 适合 Zotero/LaTeX。</p>
 </div>
 
 <div class="card">
-  <table>
-    <thead><tr><th>标题</th><th>日期</th><th>来源</th><th>状态</th><th>作者</th></tr></thead>
-    <tbody>
-      {% for watch_paper, paper in rows %}
-      <tr>
-        <td>
-          {% set href = (paper.url or "")|safe_http_url %}
-          {% if href %}<a href="{{ href }}" rel="noopener noreferrer" target="_blank">{{ paper.title }}</a>{% else %}{{ paper.title }}{% endif %}
-        </td>
-        <td>{{ paper.publication_date or "" }}</td>
-        <td>{{ paper.venue or "" }}</td>
-        <td><span class="badge">{{ watch_paper.inclusion_status }}</span></td>
-        <td>{{ paper.authors|join(", ") }}</td>
-      </tr>
-      {% else %}
-      <tr><td colspan="5" class="muted">没有符合条件的论文。</td></tr>
-      {% endfor %}
-    </tbody>
-  </table>
+  <div class="card-header">
+    <div>
+      <h2>结果</h2>
+      <p class="sub">当前显示 {{ rows|length }} 条{% if status != "ALL" %}（{{ status|status_label }}）{% endif %}；页面最多显示 200 条。</p>
+    </div>
+    <div class="card-actions">
+      <a class="button small" href="/watches/{{ watch.id }}/papers?status=INCLUDED">Included</a>
+      <a class="button small" href="/watches/{{ watch.id }}/papers?status=BORDERLINE">Borderline</a>
+      <a class="button small" href="/watches/{{ watch.id }}/papers?status=EXCLUDED">Excluded</a>
+    </div>
+  </div>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>标题</th><th>日期</th><th>来源</th><th>状态</th><th>作者</th></tr></thead>
+      <tbody>
+        {% for watch_paper, paper in rows %}
+        <tr>
+          <td>
+            {% set href = (paper.url or "")|safe_http_url %}
+            {% if href %}<a class="table-title" href="{{ href }}" rel="noopener noreferrer" target="_blank">{{ paper.title }}</a>{% else %}<span class="table-title">{{ paper.title }}</span>{% endif %}
+          </td>
+          <td class="tight">{{ paper.publication_date or "" }}</td>
+          <td>{{ paper.venue or "" }}</td>
+          <td>{{ status_badge(watch_paper.inclusion_status) }}</td>
+          <td class="muted">{{ paper.authors|join(", ") }}</td>
+        </tr>
+        {% else %}
+        <tr class="empty-row"><td colspan="5">没有符合条件的论文。</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <p class="muted small" style="margin-top: 12px">页面最多显示 200 条；导出不受此限制。人工审核改变的筛选状态会反映在实时导出中，但不会改写已发布的数据集快照。</p>
 </div>
-<p class="muted">页面最多显示 200 条；导出不受此限制。人工审核改变的筛选状态会反映在实时导出中，但不会改写已发布的数据集快照。</p>
 {% endblock %}

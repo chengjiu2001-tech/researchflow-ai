@@ -1,8 +1,19 @@
 {% extends "base.html" %}
+{% from "_ui.html" import empty_state %}
 {% block title %}新建研究主题 · ResearchFlow AI{% endblock %}
 {% block content %}
-<h1>新建研究主题</h1>
-<p class="muted">创建后先生成计划、运行 Pilot 并批准，才会开始检索。计划批准前不会产生模型筛选费用。</p>
+<section class="page-head">
+  <div style="min-width: 0">
+    <div class="breadcrumbs">
+      <a href="/">研究主题</a><span class="sep">/</span><span>新建主题</span>
+    </div>
+    <h1>新建研究主题</h1>
+    <p class="lede">创建后先生成计划、运行 Pilot 并批准，才会开始检索。计划批准前不会产生模型筛选费用。</p>
+  </div>
+  <div class="page-actions">
+    <a class="button" href="/">取消</a>
+  </div>
+</section>
 
 {% if errors %}
 <div class="warning error">
@@ -15,53 +26,103 @@
 
 <form method="post" action="/watches/new">
   <div class="card">
-    <h2 style="margin-top:0">研究问题</h2>
-    <p><label>主题名称<br><input name="name" value="{{ form.name }}" size="60" maxlength="200" required></label></p>
-    <p><label>研究问题<br><textarea name="question" rows="4" cols="80" required>{{ form.question }}</textarea></label></p>
-    <p><label>补充描述（可选）<br><textarea name="description" rows="2" cols="80">{{ form.description }}</textarea></label></p>
+    <div class="card-header">
+      <div>
+        <h2>研究问题</h2>
+        <p class="sub">描述你想持续跟踪的研究方向；主题名称会显示在工作台。</p>
+      </div>
+      <span class="badge info">第 1 步</span>
+    </div>
+    <div class="field">
+      <label for="watch-name">主题名称</label>
+      <input id="watch-name" name="name" value="{{ form.name }}" maxlength="200" required placeholder="例如：Agent memory">
+    </div>
+    <div class="field">
+      <label for="watch-question">研究问题</label>
+      <textarea id="watch-question" name="question" rows="4" required placeholder="例如：智能体如何存储、更新与遗忘长期记忆？">{{ form.question }}</textarea>
+    </div>
+    <div class="field">
+      <label for="watch-description">补充描述（可选）</label>
+      <textarea id="watch-description" name="description" rows="2" placeholder="可补充研究对象、场景或特别关注的子问题">{{ form.description }}</textarea>
+    </div>
     <fieldset>
       <legend>检索来源</legend>
-      {% for source in sources %}
-      <label style="margin-right:16px">
-        <input type="checkbox" name="sources" value="{{ source }}" {% if source in form.sources %}checked{% endif %}>
-        {{ source_labels.get(source, source) }}
-      </label>
-      {% endfor %}
+      <p class="field-hint" style="margin: 0 0 8px">来源固定为以下两项。如需更换来源，请在创建后新建主题。</p>
+      <div class="checkbox-grid">
+        {% for source in sources %}
+        <label class="check">
+          <input type="checkbox" name="sources" value="{{ source }}" {% if source in form.sources %}checked{% endif %}>
+          {{ source_labels.get(source, source) }}
+        </label>
+        {% endfor %}
+      </div>
     </fieldset>
   </div>
 
   <div class="card">
-    <h2 style="margin-top:0">时间范围与自动检查</h2>
-    <p>
-      <label>起始日期 <input type="date" name="time_from" value="{{ form.time_from }}"></label>
-      <label>截止日期（留空表示持续更新） <input type="date" name="time_to" value="{{ form.time_to }}"></label>
-    </p>
-    <p>
-      <label>频率
-        <select name="frequency">
+    <div class="card-header">
+      <div>
+        <h2>时间范围与自动检查</h2>
+        <p class="sub">截止日期留空表示持续更新；自动任务只执行增量检查。</p>
+      </div>
+      <span class="badge info">第 2 步</span>
+    </div>
+    <div class="form-grid">
+      <div class="field">
+        <label for="time-from">起始日期</label>
+        <input id="time-from" type="date" name="time_from" value="{{ form.time_from }}">
+      </div>
+      <div class="field">
+        <label for="time-to">截止日期（留空表示持续更新）</label>
+        <input id="time-to" type="date" name="time_to" value="{{ form.time_to }}">
+      </div>
+    </div>
+    <div class="form-grid">
+      <div class="field">
+        <label for="watch-frequency">频率</label>
+        <select id="watch-frequency" name="frequency">
           <option value="daily" {% if form.frequency == "daily" %}selected{% endif %}>每日</option>
           <option value="weekly" {% if form.frequency == "weekly" %}selected{% endif %}>每周</option>
           <option value="monthly" {% if form.frequency == "monthly" %}selected{% endif %}>每月</option>
         </select>
-      </label>
-      <label>日期 <input name="day" value="{{ form.day }}" size="6"></label>
-      <span class="muted">每周用 MON..SUN；每月用 1..31；每日忽略。</span>
-      <label>时间 <input type="time" name="time" value="{{ form.time }}"></label>
-    </p>
-    <label><input type="checkbox" name="catch_up" value="1" {% if form.catch_up %}checked{% endif %}> 错过时补跑最近一次</label>
-    <p class="muted">时区固定为 Asia/Shanghai；自动任务只执行增量检查。</p>
+      </div>
+      <div class="field">
+        <label for="watch-day">日期</label>
+        <input id="watch-day" name="day" value="{{ form.day }}" size="6">
+        <span class="field-hint">每周用 MON..SUN；每月用 1..31；每日忽略。</span>
+      </div>
+      <div class="field">
+        <label for="watch-time">时间</label>
+        <input id="watch-time" type="time" name="time" value="{{ form.time }}">
+      </div>
+    </div>
+    <label class="check"><input type="checkbox" name="catch_up" value="1" {% if form.catch_up %}checked{% endif %}> 错过时补跑最近一次</label>
+    <p class="muted small">时区固定为 Asia/Shanghai；默认错过超过 15 分钟即跳过本次。</p>
   </div>
 
   <div class="card">
-    <h2 style="margin-top:0">预算</h2>
-    <p>
-      <label>每次增量预算（USD） <input name="weekly_usd" value="{{ form.weekly_usd }}" size="10"></label>
-      <label>基线运行预算（USD） <input name="baseline_usd" value="{{ form.baseline_usd }}" size="10"></label>
-    </p>
-    <label><input type="checkbox" name="hard_stop" value="1" {% if form.hard_stop %}checked{% endif %}> 达到预算时停止新增筛选</label>
+    <div class="card-header">
+      <div>
+        <h2>预算</h2>
+        <p class="sub">预算按每次运行上限保护；达到上限后可停止新增筛选。</p>
+      </div>
+      <span class="badge info">第 3 步</span>
+    </div>
+    <div class="form-grid two">
+      <div class="field">
+        <label for="weekly-usd">每次增量预算（USD）</label>
+        <input id="weekly-usd" name="weekly_usd" value="{{ form.weekly_usd }}" size="10">
+      </div>
+      <div class="field">
+        <label for="baseline-usd">基线运行预算（USD）</label>
+        <input id="baseline-usd" name="baseline_usd" value="{{ form.baseline_usd }}" size="10">
+      </div>
+    </div>
+    <label class="check"><input type="checkbox" name="hard_stop" value="1" {% if form.hard_stop %}checked{% endif %}> 达到预算时停止新增筛选</label>
+    <div class="form-actions">
+      <button type="submit" class="primary">创建主题</button>
+      <a class="button" href="/">取消</a>
+    </div>
   </div>
-
-  <button type="submit" class="primary">创建主题</button>
-  <a class="button" href="/">取消</a>
 </form>
 {% endblock %}

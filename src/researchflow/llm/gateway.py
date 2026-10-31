@@ -193,11 +193,13 @@ class DeepSeekGateway:
         if not isinstance(data, dict):
             raise LLMError("DeepSeek response is not a JSON object")
         try:
-            content_text = data["choices"][0]["message"]["content"]
+            choice = data["choices"][0]
+            content_text = choice["message"]["content"]
         except (KeyError, IndexError, TypeError) as exc:
             raise LLMError("DeepSeek response has no message content") from exc
-        if not isinstance(content_text, str) or not content_text:
-            raise LLMError("DeepSeek returned empty content")
+        finish_reason = (
+            choice.get("finish_reason") if isinstance(choice, dict) else None
+        )
 
         usage_data = data.get("usage") or {}
         input_tokens = int(usage_data.get("prompt_tokens", 0))
@@ -212,6 +214,27 @@ class DeepSeekGateway:
         request_id = response.headers.get("x-request-id") or data.get("id")
         input_hash = hashlib.sha256(f"{model}\n{system}\n{user}".encode()).hexdigest()
 
+        if not isinstance(content_text, str) or not content_text:
+            result = LLMResult(
+                content=_UnparsedContent(
+                    raw_text=content_text if isinstance(content_text, str) else ""
+                ),
+                model=model,
+                provider_model=provider_model,
+                usage=usage,
+                cost_usd=cost,
+                request_id=request_id,
+                input_hash=input_hash,
+            )
+            suffix = (
+                " (finish_reason=length: output token limit reached)"
+                if finish_reason == "length"
+                else ""
+            )
+            raise LLMValidationError(
+                f"DeepSeek returned empty content{suffix}", result
+            )
+
         try:
             parsed = response_model.model_validate_json(content_text)
         except (ValidationError, ValueError) as exc:
@@ -224,8 +247,14 @@ class DeepSeekGateway:
                 request_id=request_id,
                 input_hash=input_hash,
             )
+            prefix = (
+                "DeepSeek output was truncated at the token limit; "
+                if finish_reason == "length"
+                else ""
+            )
             raise LLMValidationError(
-                f"invalid JSON for {response_model.__name__}: {exc}", result
+                f"{prefix}invalid JSON for {response_model.__name__}: {exc}",
+                result,
             ) from exc
 
         return LLMResult(

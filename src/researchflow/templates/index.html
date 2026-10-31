@@ -1,38 +1,101 @@
 {% extends "base.html" %}
+{% from "_ui.html" import status_badge, stat, empty_state, budget_meter %}
 {% block title %}研究主题 · ResearchFlow AI{% endblock %}
 {% block content %}
-<h1>研究主题</h1>
-<p class="muted">所有数据保存在本机 PostgreSQL；只保存元数据，不缓存也不公开分发全文。</p>
-<p><a class="button" href="/watches/new">新建主题</a></p>
-<div class="card">
-  <h2 style="margin-top:0">月度预算</h2>
+<section class="hero">
+  <div class="hero-inner">
+    <div>
+      <div class="eyebrow">Research operations · 本地优先</div>
+      <h1>研究主题</h1>
+      <p class="lede">所有数据保存在本机 PostgreSQL；只保存元数据，不缓存也不公开分发全文。生成计划、验证检索、人工审核，然后把稳定的候选集合交给下游分析。</p>
+      <div class="button-row" style="margin-top: 18px">
+        <a class="button primary" href="/watches/new">新建主题</a>
+        <a class="button" href="/settings">预算与通知设置</a>
+      </div>
+    </div>
+  </div>
+</section>
+
+<div class="stat-grid">
+  {{ stat("研究主题", dashboard.watch_count, dashboard.active_count ~ " 个运行中", "accent") }}
+  {{ stat("实时纳入论文", dashboard.included_total, "按当前人工审核结果", "ok") }}
+  {{ stat("待人工审核", dashboard.borderline_total, "Borderline 等待判断", "warn") }}
+  {{ stat("已发布数据集", dashboard.published_count, "已有可引用的稳定快照", "violet") }}
+</div>
+
+<div class="card soft">
+  <div class="card-header">
+    <div>
+      <h2>月度预算</h2>
+      <p class="sub">{{ budget.get("period", "") }} · Asia/Shanghai 自然月 · 全系统共用</p>
+    </div>
+    <div class="card-actions">
+      <a class="button small" href="/notifications">通知记录</a>
+      <a class="button small" href="/settings">预算设置</a>
+    </div>
+  </div>
   {% if budget.get("enabled") %}
-    <p>月份 {{ budget.get("period", "") }} · 已花 ${{ budget.get("spent_usd", "0.00") }} · 预占 ${{ budget.get("reserved_usd", "0.00") }} · 可用 ${{ budget.get("available_usd", "0.00") }} / 上限 ${{ budget.get("limit_usd", "0.00") }}</p>
+    {{ budget_meter(budget) }}
     {% if budget.get("overage_usd", "0.00") != "0.00" %}
-      <div class="warning">已超出月度上限 ${{ budget.get("overage_usd") }}。</div>
+      <div class="warning">已超出月度上限 ${{ budget.get("overage_usd") }}。新的付费任务会被阻止。</div>
     {% endif %}
+    <p class="muted small" style="margin-top: 10px">预算包含已花费与未结束任务的预占；修改上限不会取消已经开始的运行。</p>
   {% else %}
-    <p>未启用。</p>
+    <div class="warning">月度预算未启用；金额仍按同一公式计算，仅用于审计。</div>
+    {{ budget_meter(budget) }}
   {% endif %}
-  <p><a href="/settings">打开设置</a> · <a href="/notifications">查看通知</a></p>
 </div>
-<div class="card">
-  <table>
-    <thead><tr><th>名称</th><th>状态</th><th>来源</th><th>当前数据</th></tr></thead>
-    <tbody>
-      {% for watch in watches %}
-      <tr>
-        <td><a href="/watches/{{ watch.id }}">{{ watch.name }}</a></td>
-        <td><span class="badge">{{ watch.status }}</span></td>
-        <td>{{ watch.sources|join(", ") }}</td>
-        <td>
-          {% if watch.current_dataset_version_id %}已发布{% else %}尚未发布{% endif %}
-        </td>
-      </tr>
-      {% else %}
-      <tr><td colspan="4" class="muted">还没有主题。点击上方“新建主题”开始。</td></tr>
+
+<div class="section">
+  <div>
+    <h2>所有主题</h2>
+    <span class="muted">共 {{ dashboard.watch_count }} 个研究主题</span>
+  </div>
+  <a class="button small" href="/watches/new">+ 新建主题</a>
+</div>
+
+{% if watches %}
+<div class="watch-grid">
+  {% for watch in watches %}
+  {% set stats = watch_stats.get(watch.id, {}) %}
+  <article class="watch-card">
+    <div class="watch-card-head">
+      <div style="min-width: 0">
+        <div class="chip-row" style="margin-bottom: 7px">
+          {{ status_badge(watch.status) }}
+          <span class="raw-status">{{ watch.status }}</span>
+        </div>
+        <h3><a href="/watches/{{ watch.id }}">{{ watch.name }}</a></h3>
+      </div>
+    </div>
+    <p class="watch-question">{{ watch.question }}</p>
+    <div class="chip-row">
+      {% for source in watch.sources %}
+        <span class="chip source">{{ SOURCE_LABELS.get(source, source) }}</span>
       {% endfor %}
-    </tbody>
-  </table>
+    </div>
+    <div class="watch-metrics">
+      <div><strong>{{ stats.get("INCLUDED", 0) }}</strong><span>纳入</span></div>
+      <div><strong>{{ stats.get("BORDERLINE", 0) }}</strong><span>待审核</span></div>
+      <div><strong>{{ stats.get("EXCLUDED", 0) }}</strong><span>排除</span></div>
+    </div>
+    <div class="watch-card-foot">
+      {% if watch.current_dataset_version_id %}
+        <span class="badge ok">已发布</span>
+      {% else %}
+        <span class="badge neutral">尚未发布</span>
+      {% endif %}
+      <a href="/watches/{{ watch.id }}" class="small">打开主题 →</a>
+    </div>
+  </article>
+  {% endfor %}
 </div>
+{% else %}
+<div class="card">
+  {{ empty_state("还没有研究主题", "创建一个主题，生成检索计划并验证后再开始自动检查。", "+") }}
+  <div class="button-row" style="justify-content: center">
+    <a class="button primary" href="/watches/new">新建第一个主题</a>
+  </div>
+</div>
+{% endif %}
 {% endblock %}

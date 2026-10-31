@@ -119,7 +119,7 @@ curl -s -X POST http://127.0.0.1:8000/api/v1/watches \
 12. 打开 `/notifications` 查看最近 100 条通知；`FAILED` / `SKIPPED` 可重发。邮件投递失败不会影响 Run、数据集发布或导出。
 13. 每次终态 Run 都会在站内生成 digest；非取消的运行默认发送每轮摘要邮件（含纳入/待审核/排除计数）。从主题页 Run 表格的“摘要”或 Run 详情页的“查看本次摘要”进入。取消 Run 会生成 digest，但不发送运行邮件。
 
-生成计划、Pilot、基线运行和增量运行都只入队，需要 Worker 在线；处理完成后刷新页面。批准、查询、预览、人工审核与导出是同步操作。
+生成计划、AI 辅助填写、Pilot、基线运行和增量运行都只入队，需要 Worker 在线；处理完成后刷新页面。批准、查询、预览、人工审核与导出是同步操作。
 
 Dataset 是 `CANDIDATE` 类型，只有纳入论文的元数据，`extraction_status=DEFERRED`，没有字段或证据。没有纳入论文时不创建空数据集，Watch 指针保持原值。人工审核不会改写历史数据集快照；后续增量发布会生成包含实时文献库的新版本，人工结论会被保留。
 
@@ -133,6 +133,13 @@ Dataset 是 `CANDIDATE` 类型，只有纳入论文的元数据，`extraction_st
   - **重筛现有自动结论**：创建一个 `BACKFILL` 筛选运行，只重筛非人工结论；人工结论永不覆盖。
   - **重建基线**：按新计划完整重建候选集；人工审核结论仍受保护。
 - 已有运行未结束时禁止批准带数据集的计划变更。重筛预算读取 `budget.rescreen_usd`，缺失时默认 $10；重建基线读取 `budget.baseline_usd`。
+
+### AI 辅助填写计划
+
+- 最新计划版本的“编辑计划”页新增“AI 辅助填写”。只需填写研究问题描述（最多 6000 字符，默认带入主题的研究问题与描述），点击“AI 生成并填入”。
+- 提交后会创建下一个计划版本并入队 `generate_plan`，页面会自动轮询生成状态；Worker 完成后自动刷新，把主题、摘要、概念、起止日期、逐源查询、纳排标准与字段 JSON 填入普通编辑表单，仍可手动修改后保存为再下一个版本。
+- 生成使用 DeepSeek，计入 `model_calls` 与月度预算；预算不足时返回 409 并保留当前计划。描述为空或超过 6000 字符返回 422；生成失败会在页面显示失败原因并允许重试。
+- 生成期间原生效计划继续有效；新版本仍需 Pilot 与批准。Worker 未运行时页面会一直显示“AI 正在生成计划”。
 
 ### 自动检查与增量检查点
 
@@ -178,7 +185,7 @@ export TEST_DATABASE_URL="postgresql+asyncpg://postgres@localhost:5432/researchf
 uv run pytest -q
 ```
 
-`TEST_DATABASE_URL` 未设置时数据库测试会跳过；该 URL 仅用于本机测试。自动化测试使用 FakeConnector、FakeGateway 与 FakeEmailSender，覆盖 Watch → Plan → Pilot → Approve → Baseline/DELTA Run → Candidate Dataset、检查点与已知跳过、定时调度、新建主题与计划编辑 UI、影响预览与三种应用方式、人工结论保护、CSV/RIS/BibTeX 格式、状态/标题筛选、Borderline 审核写回与审核后导出，以及 digest 内容、每轮摘要（含 0 新增）、邮件渲染安全、通知状态机、月度预算阻止、阈值告警和设置/通知/摘要页面。真实 DeepSeek、OpenAlex 与 arXiv 已用于本地手工验收，但不属于自动化测试；SMTP 需在配置后由用户通过设置页“发送测试邮件”验证，未纳入自动化测试。
+`TEST_DATABASE_URL` 未设置时数据库测试会跳过；该 URL 仅用于本机测试。自动化测试使用 FakeConnector、FakeGateway 与 FakeEmailSender，覆盖 Watch → Plan → Pilot → Approve → Baseline/DELTA Run → Candidate Dataset、检查点与已知跳过、定时调度、新建主题与计划编辑 UI、研究问题描述驱动的计划生成与 AI 辅助填写 UI（异步轮询、失败重试、预算阻止）、影响预览与三种应用方式、人工结论保护、CSV/RIS/BibTeX 格式、状态/标题筛选、Borderline 审核写回与审核后导出，以及 digest 内容、每轮摘要（含 0 新增）、邮件渲染安全、通知状态机、月度预算阻止、阈值告警和设置/通知/摘要页面。真实 DeepSeek、OpenAlex 与 arXiv 已用于本地手工验收，但不属于自动化测试；SMTP 需在配置后由用户通过设置页“发送测试邮件”验证，未纳入自动化测试。
 
 评估筛选质量：
 
@@ -211,6 +218,7 @@ LLM 只在计划生成与 `BASELINE` / `DELTA` / 重筛 `BACKFILL` 的筛选中�
 - `RUN_IN_PROGRESS`：同一 Watch 同时只允许一个非终态 Run；计划变更也要等当前运行结束。
 - `PILOT_REQUIRED`：Pilot 未成功，批准被拒绝。
 - `PLAN_NOT_VALIDATED`：查看计划验证错误，修正或重新生成计划。
+- 计划生成报 `DeepSeek returned empty content` 或 `Invalid JSON ... EOF` / `output was truncated`：通常是 thinking token 与 JSON 输出共用上限导致截断。当前计划生成预留 16,000 output tokens；升级后重新点击“AI 生成并填入”即可重试。仍失败时可缩短研究问题描述，并确认 DeepSeek 服务正常。已付费但格式无效的响应也会写入 `model_calls`。
 - `DELTA_REQUIRES_BASELINE`：尚未建立基线库或检查点，先运行一次基线。
 - `IMPACT_PREVIEW_REQUIRED` / `IMPACT_PREVIEW_STALE`：已有文献库时必须先生成影响预览；预览过期或实时计数已变化时需重新生成。
 - `ACTIVE_PLAN_CANNOT_BE_EDITED`：API 直接编辑当前生效计划会被拒绝；请通过 UI 创建新版本（UI 使用显式允许模式）。

@@ -18,7 +18,7 @@ from researchflow.llm.gateway import (
     LLMValidationError,
     record_model_call,
 )
-from researchflow.llm.plan_agent import PlanAgent
+from researchflow.llm.plan_agent import MAX_RESEARCH_BRIEF_CHARS, PlanAgent
 from researchflow.llm.screen_agent import SCREEN_MODEL, SCREEN_PROMPT_VERSION
 from researchflow.models import (
     Job,
@@ -115,12 +115,21 @@ async def _lock_watch_plans(
     )
 
 
+def _normalize_research_brief(value: str | None) -> str | None:
+    brief = (value or "").strip()
+    if len(brief) > MAX_RESEARCH_BRIEF_CHARS:
+        raise PlanError("RESEARCH_BRIEF_TOO_LONG")
+    return brief or None
+
+
 async def create_plan_request(
     session: AsyncSession,
     watch_id: uuid.UUID,
     *,
     settings: Settings | None = None,
+    research_brief: str | None = None,
 ) -> PlanVersion:
+    brief = _normalize_research_brief(research_brief)
     if settings is not None:
         await acquire_budget_lock(session)
     watch = await _lock_writable_watch(session, watch_id)
@@ -158,12 +167,10 @@ async def create_plan_request(
     )
     session.add(plan)
     await session.flush()
-    session.add(
-        Job(
-            kind="generate_plan",
-            payload={"plan_version_id": str(plan.id)},
-        )
-    )
+    payload = {"plan_version_id": str(plan.id)}
+    if brief:
+        payload["research_brief"] = brief
+    session.add(Job(kind="generate_plan", payload=payload))
     await session.commit()
     await session.refresh(plan)
     return plan
@@ -175,8 +182,10 @@ async def generate_plan_for_version(
     gateway: JsonGateway,
     *,
     feedback: str | None = None,
+    research_brief: str | None = None,
     model: str = "deepseek-v4-pro",
 ) -> PlanVersion:
+    brief = _normalize_research_brief(research_brief)
     # Lock the plan row through commit so a concurrent generation for the same
     # plan cannot make a second paid call. populate_existing makes the DRAFT
     # re-check observe the committed state after the lock is acquired.
@@ -199,7 +208,9 @@ async def generate_plan_for_version(
 
     agent = PlanAgent(gateway, model=model)
     try:
-        drafted = await agent.draft(watch, feedback=feedback)
+        drafted = await agent.draft(
+            watch, feedback=feedback, research_brief=brief
+        )
     except LLMValidationError as exc:
         # The gateway already paid for this call, but raised before a parsed
         # DraftedPlan existed. Release the plan lock, then record the call in

@@ -15,10 +15,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from researchflow.api.watches import Schedule as ScheduleConfig
 from researchflow.api.watches import WatchCreate
 from researchflow.db import get_session
-from researchflow.enums import NotificationKind, NotificationStatus
+from researchflow.enums import JobStatus, NotificationKind, NotificationStatus
+from researchflow.llm.plan_agent import MAX_RESEARCH_BRIEF_CHARS
 from researchflow.models import (
     DatasetVersion,
     Digest,
+    Job,
     Notification,
     Paper,
     PlanVersion,
@@ -38,7 +40,7 @@ from researchflow.services.app_settings import (
     parse_monthly_budget,
     parse_recipients,
 )
-from researchflow.services.budget import build_budget_snapshot
+from researchflow.services.budget import BudgetExceeded, build_budget_snapshot
 from researchflow.services.compiler import (
     FieldSpec,
     PlanDraft,
@@ -52,7 +54,7 @@ from researchflow.services.notifications import (
     retry_notification,
     send_test_email,
 )
-from researchflow.services.plans import PlanError, edit_plan
+from researchflow.services.plans import PlanError, create_plan_request, edit_plan
 from researchflow.services.reviews import ReviewError, review_borderline_paper
 from researchflow.services.runs import RUN_STAGE_NAMES
 from researchflow.services.scheduling import next_occurrence, parse_schedule
@@ -107,7 +109,15 @@ PLAN_EDIT_ERRORS = {
     "WATCH_ARCHIVED": "该主题已归档，不能修改计划。",
     "PLAN_VERSION_STALE": "计划已更新，请刷新后重试。",
     "PLAN_NOT_FOUND": "找不到该计划版本。",
+    "RESEARCH_BRIEF_TOO_LONG": (
+        f"研究问题描述不能超过 {MAX_RESEARCH_BRIEF_CHARS} 个字符。"
+    ),
 }
+ASSIST_BRIEF_REQUIRED = "请填写研究问题描述。"
+ASSIST_BRIEF_TOO_LONG = (
+    f"研究问题描述不能超过 {MAX_RESEARCH_BRIEF_CHARS} 个字符。"
+)
+ASSIST_JOB_ACTIVE_MESSAGE = "当前计划正在生成，请等待完成或刷新页面后再试。"
 SOURCE_LABELS = {"openalex": "OpenAlex", "arxiv": "arXiv"}
 NOTIFICATION_KIND_LABELS = {
     NotificationKind.RUN_DIGEST.value: "运行摘要",
@@ -135,6 +145,161 @@ TEST_EMAIL_ERRORS = {
 templates.env.globals["NOTIFICATION_KIND_LABELS"] = NOTIFICATION_KIND_LABELS
 templates.env.globals["NOTIFICATION_STATUS_LABELS"] = NOTIFICATION_STATUS_LABELS
 templates.env.globals["SKIP_REASON_LABELS"] = SKIP_REASON_LABELS
+templates.env.globals["SOURCE_LABELS"] = SOURCE_LABELS
+
+STATUS_LABELS = {
+    "DRAFT": "草稿",
+    "PILOT_READY": "Pilot 就绪",
+    "ACTIVE": "运行中",
+    "PAUSED": "已暂停",
+    "ARCHIVED": "已归档",
+    "VALIDATED": "已校验",
+    "SUPERSEDED": "已取代",
+    "QUEUED": "已排队",
+    "RETRIEVING": "检索中",
+    "NORMALIZING": "标准化中",
+    "SCREENING": "筛选中",
+    "EXTRACTING": "抽取中",
+    "VERIFYING": "校验中",
+    "PUBLISHING": "发布中",
+    "COMPLETED": "已完成",
+    "COMPLETED_WITH_WARNINGS": "已完成（有警告）",
+    "FAILED": "失败",
+    "CANCELLED": "已取消",
+    "PENDING": "待处理",
+    "RUNNING": "进行中",
+    "SUCCEEDED": "成功",
+    "SKIPPED": "已跳过",
+    "PARTIAL": "部分完成",
+    "INCLUDED": "纳入",
+    "EXCLUDED": "排除",
+    "BORDERLINE": "待审核",
+    "AUTO_PUBLISHED": "自动发布",
+    "REVIEWED": "已复核",
+    "CANDIDATE": "候选",
+    "SENT": "已发送",
+    "SENDING": "发送中",
+}
+OK_STATUSES = {
+    "ACTIVE",
+    "INCLUDED",
+    "SUCCEEDED",
+    "COMPLETED",
+    "SENT",
+    "REVIEWED",
+    "AUTO_PUBLISHED",
+    "APPROVED",
+    "HUMAN_VERIFIED",
+    "RULES_PASSED",
+}
+WARN_STATUSES = {
+    "PILOT_READY",
+    "PAUSED",
+    "BORDERLINE",
+    "PARTIAL",
+    "COMPLETED_WITH_WARNINGS",
+    "SKIPPED",
+    "PENDING",
+    "QUEUED",
+}
+DANGER_STATUSES = {
+    "FAILED",
+    "CANCELLED",
+    "REJECTED",
+    "FLAGGED",
+    "HUMAN_REJECTED",
+}
+INFO_STATUSES = {
+    "DRAFT",
+    "VALIDATED",
+    "RETRIEVING",
+    "NORMALIZING",
+    "SCREENING",
+    "EXTRACTING",
+    "VERIFYING",
+    "PUBLISHING",
+    "RUNNING",
+    "SENDING",
+}
+RUN_MODE_LABELS = {
+    "BASELINE": "基线",
+    "DELTA": "增量",
+    "BACKFILL": "重筛",
+    "RECONCILE": "对账",
+    "RETRY": "重试",
+}
+RUN_TRIGGER_LABELS = {"SCHEDULE": "自动检查", "MANUAL": "手动检查"}
+COUNT_LABELS = {
+    "total": "总数",
+    "candidates": "候选",
+    "unique_candidates": "去重候选",
+    "included": "纳入",
+    "borderline": "待审核",
+    "excluded": "排除",
+    "failed": "失败",
+    "pending": "待处理",
+    "known_skipped": "已知跳过",
+    "auto": "自动结论",
+    "human": "人工结论",
+    "records_seen": "读取",
+    "records_new": "新增",
+    "records_known": "已知跳过",
+}
+
+
+def _status_label(value: object) -> str:
+    raw = str(value or "")
+    return STATUS_LABELS.get(raw, raw)
+
+
+def _status_tone(value: object) -> str:
+    raw = str(value or "")
+    if raw in OK_STATUSES:
+        return "ok"
+    if raw in WARN_STATUSES:
+        return "warn"
+    if raw in DANGER_STATUSES:
+        return "danger"
+    if raw in INFO_STATUSES:
+        return "info"
+    return "neutral"
+
+
+def _mode_label(value: object) -> str:
+    raw = str(value or "")
+    return RUN_MODE_LABELS.get(raw, raw)
+
+
+def _trigger_label(value: object) -> str:
+    raw = str(value or "")
+    return RUN_TRIGGER_LABELS.get(raw, raw)
+
+
+def _count_label(value: object) -> str:
+    raw = str(value or "")
+    return COUNT_LABELS.get(raw, raw)
+
+
+def _budget_percent(value: object) -> int:
+    budget = value if isinstance(value, dict) else {}
+    try:
+        limit = float(budget.get("limit_usd") or 0)
+        committed = float(
+            budget.get("committed_usd") or budget.get("spent_usd") or 0
+        )
+    except (TypeError, ValueError):
+        return 0
+    if limit <= 0:
+        return 0
+    return max(0, min(100, round(committed / limit * 100)))
+
+
+templates.env.filters["status_label"] = _status_label
+templates.env.filters["status_tone"] = _status_tone
+templates.env.filters["mode_label"] = _mode_label
+templates.env.filters["trigger_label"] = _trigger_label
+templates.env.filters["count_label"] = _count_label
+templates.env.filters["budget_percent"] = _budget_percent
 
 
 def _new_watch_form() -> dict:
@@ -246,14 +411,87 @@ def _source_rationales(plan_json: dict) -> dict[str, str]:
     }
 
 
-def _plan_edit_context(watch: Watch, plan: PlanVersion) -> dict:
+async def _latest_plan_generation_job(
+    session: AsyncSession, plan_id: uuid.UUID
+) -> Job | None:
+    return await session.scalar(
+        select(Job)
+        .where(
+            Job.kind == "generate_plan",
+            Job.payload["plan_version_id"].astext == str(plan_id),
+        )
+        .order_by(Job.created_at.desc(), Job.id.desc())
+        .limit(1)
+    )
+
+
+def _default_research_brief(watch: Watch) -> str:
+    parts: list[str] = []
+    question = (watch.question or "").strip()
+    description = (watch.description or "").strip()
+    if question:
+        parts.append(question)
+    if description and description != question:
+        parts.append(description)
+    return "\n\n".join(parts)[:MAX_RESEARCH_BRIEF_CHARS]
+
+
+def _plan_edit_context(
+    watch: Watch,
+    plan: PlanVersion,
+    *,
+    generation_job: Job | None = None,
+    assist_brief: str | None = None,
+    assist_error: str = "",
+) -> dict:
     plan_json = plan.plan_json if isinstance(plan.plan_json, dict) else {}
     queries = _source_queries(plan_json)
+    validation = (
+        plan.validation_json if isinstance(plan.validation_json, dict) else {}
+    )
+    raw_validation_errors = validation.get("errors")
+    plan_validation_errors = (
+        [str(error) for error in raw_validation_errors][:20]
+        if isinstance(raw_validation_errors, list)
+        else []
+    )
+    job_payload = (
+        generation_job.payload
+        if generation_job is not None
+        and isinstance(generation_job.payload, dict)
+        else {}
+    )
+    job_brief = job_payload.get("research_brief")
+    job_brief = job_brief.strip() if isinstance(job_brief, str) else ""
+    generation_status = generation_job.status if generation_job else ""
+    generation_pending = (
+        generation_status in (JobStatus.PENDING.value, JobStatus.RUNNING.value)
+        and not plan_json
+    )
+    generation_error = ""
+    if generation_status == JobStatus.FAILED.value and not plan_json:
+        generation_error = (
+            (generation_job.last_error or "").strip()
+            or "生成任务失败，请重试。"
+        )[:2000]
+    if assist_brief is not None:
+        active_brief = assist_brief
+    else:
+        active_brief = job_brief or _default_research_brief(watch)
     return {
         "watch": watch,
         "plan": plan,
         "next_version": plan.version + 1,
         "is_active": plan.status == "ACTIVE",
+        "generation_pending": generation_pending,
+        "generation_error": generation_error,
+        "assist_generated": bool(job_brief and plan_json),
+        "assist_brief": active_brief,
+        "assist_error": assist_error,
+        "assist_status_url": (
+            f"/watches/{watch.id}/plans/{plan.version}/assist-status"
+        ),
+        "plan_validation_errors": plan_validation_errors,
         "form": {
             "topic": plan_json.get("topic", ""),
             "summary": plan_json.get("summary", ""),
@@ -274,6 +512,58 @@ def _plan_edit_context(watch: Watch, plan: PlanVersion) -> dict:
     }
 
 
+def _watch_pipeline(
+    watch: Watch,
+    latest_plan: PlanVersion | None,
+    checkpoints: list[SourceCheckpoint],
+) -> list[dict]:
+    pilot = (
+        latest_plan.pilot_json
+        if latest_plan is not None
+        and isinstance(latest_plan.pilot_json, dict)
+        else {}
+    )
+    pilot_ok = bool(pilot.get("success"))
+    activated = bool(watch.current_dataset_version_id)
+    has_checkpoints = bool(checkpoints)
+
+    plan_state = "done" if latest_plan is not None else "current"
+    plan_hint = (
+        f"v{latest_plan.version} · {_status_label(latest_plan.status)}"
+        if latest_plan is not None
+        else "先描述研究问题，让 AI 生成计划"
+    )
+    if pilot_ok:
+        pilot_state, pilot_hint = "done", "检索验证已通过"
+    elif latest_plan is not None and latest_plan.status in ("VALIDATED", "ACTIVE"):
+        pilot_state, pilot_hint = "current", "验证检索效果与预估成本"
+    elif pilot:
+        pilot_state, pilot_hint = "current", "上次验证未通过，请调整计划"
+    else:
+        pilot_state, pilot_hint = "pending", "生成计划后可用"
+    if activated:
+        approve_state, approve_hint = "done", "计划已生效"
+    elif pilot_ok and watch.status != "ARCHIVED":
+        approve_state, approve_hint = "current", "确认后开始持续筛选"
+    else:
+        approve_state, approve_hint = "pending", "验证通过后可用"
+    if has_checkpoints:
+        check_state = "done"
+        check_hint = f"已建立 {len(checkpoints)} 个检查点"
+    elif watch.status == "ACTIVE":
+        check_state, check_hint = "current", "等待下一次增量检查"
+    elif watch.status == "ARCHIVED":
+        check_state, check_hint = "pending", "主题已归档"
+    else:
+        check_state, check_hint = "pending", "批准后自动启用"
+    return [
+        {"label": "生成计划", "hint": plan_hint, "state": plan_state},
+        {"label": "Pilot 验证", "hint": pilot_hint, "state": pilot_state},
+        {"label": "批准生效", "hint": approve_hint, "state": approve_state},
+        {"label": "增量检查", "hint": check_hint, "state": check_state},
+    ]
+
+
 @router.get("/", response_class=HTMLResponse)
 async def index(request: Request, session: SessionDep):
     services = request.app.state.services
@@ -282,10 +572,41 @@ async def index(request: Request, session: SessionDep):
     watches = (
         await session.scalars(select(Watch).order_by(Watch.created_at.desc()))
     ).all()
+    watch_stats: dict[uuid.UUID, dict[str, int]] = {}
+    if watches:
+        rows = await session.execute(
+            select(
+                WatchPaper.watch_id,
+                WatchPaper.inclusion_status,
+                func.count(),
+            )
+            .where(WatchPaper.watch_id.in_([watch.id for watch in watches]))
+            .group_by(WatchPaper.watch_id, WatchPaper.inclusion_status)
+        )
+        for watch_id, status, count in rows:
+            watch_stats.setdefault(watch_id, {})[status] = int(count)
+    dashboard = {
+        "watch_count": len(watches),
+        "active_count": sum(1 for watch in watches if watch.status == "ACTIVE"),
+        "published_count": sum(
+            1 for watch in watches if watch.current_dataset_version_id
+        ),
+        "included_total": sum(
+            stats.get("INCLUDED", 0) for stats in watch_stats.values()
+        ),
+        "borderline_total": sum(
+            stats.get("BORDERLINE", 0) for stats in watch_stats.values()
+        ),
+    }
     return templates.TemplateResponse(
         request,
         "index.html",
-        {"watches": watches, "budget": snapshot.as_dict()},
+        {
+            "watches": watches,
+            "budget": snapshot.as_dict(),
+            "watch_stats": watch_stats,
+            "dashboard": dashboard,
+        },
     )
 
 
@@ -385,10 +706,24 @@ async def notifications_page(request: Request, session: SessionDep):
             select(Watch.id, Watch.name).where(Watch.id.in_(watch_ids))
         )
         watch_names = {watch_id: name for watch_id, name in rows}
+    notification_summary = {
+        "total": len(notifications),
+        "sent": sum(1 for item in notifications if item.status == "SENT"),
+        "failed": sum(1 for item in notifications if item.status == "FAILED"),
+        "pending": sum(
+            1
+            for item in notifications
+            if item.status in ("PENDING", "SENDING")
+        ),
+    }
     return templates.TemplateResponse(
         request,
         "notifications.html",
-        {"notifications": notifications, "watch_names": watch_names},
+        {
+            "notifications": notifications,
+            "watch_names": watch_names,
+            "notification_summary": notification_summary,
+        },
     )
 
 
@@ -571,8 +906,11 @@ async def plan_edit_page(
         return RedirectResponse(
             f"/watches/{watch_id}?error=plan-stale", status_code=303
         )
+    generation_job = await _latest_plan_generation_job(session, plan.id)
     return templates.TemplateResponse(
-        request, "plan_edit.html", _plan_edit_context(watch, plan)
+        request,
+        "plan_edit.html",
+        _plan_edit_context(watch, plan, generation_job=generation_job),
     )
 
 
@@ -682,6 +1020,171 @@ async def save_plan_form(
         f"/watches/{watch_id}?saved=plan&version={new_plan.version}",
         status_code=303,
     )
+
+
+@router.post("/watches/{watch_id}/plans/{version}/assist")
+async def plan_assist_form(
+    watch_id: uuid.UUID,
+    version: int,
+    request: Request,
+    session: SessionDep,
+    research_brief: Annotated[str, Form()] = "",
+):
+    watch = await session.get(Watch, watch_id)
+    if watch is None:
+        raise HTTPException(status_code=404, detail="watch not found")
+    plan = await session.scalar(
+        select(PlanVersion).where(
+            PlanVersion.watch_id == watch_id,
+            PlanVersion.version == version,
+        )
+    )
+    if plan is None:
+        raise HTTPException(status_code=404, detail="plan not found")
+    if watch.status == "ARCHIVED":
+        return RedirectResponse(
+            f"/watches/{watch_id}?error=plan-archived", status_code=303
+        )
+    latest_version = await session.scalar(
+        select(func.max(PlanVersion.version)).where(
+            PlanVersion.watch_id == watch_id
+        )
+    )
+    if latest_version != version:
+        return RedirectResponse(
+            f"/watches/{watch_id}?error=plan-stale", status_code=303
+        )
+
+    generation_job = await _latest_plan_generation_job(session, plan.id)
+    if generation_job is not None and generation_job.status in (
+        JobStatus.PENDING.value,
+        JobStatus.RUNNING.value,
+    ):
+        context = _plan_edit_context(
+            watch,
+            plan,
+            generation_job=generation_job,
+            assist_brief=research_brief,
+            assist_error=ASSIST_JOB_ACTIVE_MESSAGE,
+        )
+        return templates.TemplateResponse(
+            request, "plan_edit.html", context, status_code=409
+        )
+
+    brief = research_brief.strip()
+    if not brief:
+        context = _plan_edit_context(
+            watch,
+            plan,
+            generation_job=generation_job,
+            assist_brief=research_brief,
+            assist_error=ASSIST_BRIEF_REQUIRED,
+        )
+        return templates.TemplateResponse(
+            request, "plan_edit.html", context, status_code=422
+        )
+    if len(brief) > MAX_RESEARCH_BRIEF_CHARS:
+        context = _plan_edit_context(
+            watch,
+            plan,
+            generation_job=generation_job,
+            assist_brief=research_brief,
+            assist_error=ASSIST_BRIEF_TOO_LONG,
+        )
+        return templates.TemplateResponse(
+            request, "plan_edit.html", context, status_code=422
+        )
+
+    try:
+        new_plan = await create_plan_request(
+            session,
+            watch_id,
+            settings=request.app.state.services.settings,
+            research_brief=brief,
+        )
+    except BudgetExceeded as exc:
+        await session.rollback()
+        watch = await session.scalar(
+            select(Watch)
+            .where(Watch.id == watch_id)
+            .execution_options(populate_existing=True)
+        )
+        plan = await session.scalar(
+            select(PlanVersion)
+            .where(
+                PlanVersion.watch_id == watch_id,
+                PlanVersion.version == version,
+            )
+            .execution_options(populate_existing=True)
+        )
+        if watch is None or plan is None:
+            raise HTTPException(
+                status_code=404, detail="plan not found"
+            ) from None
+        context = _plan_edit_context(
+            watch,
+            plan,
+            assist_brief=brief,
+            assist_error=exc.message,
+        )
+        return templates.TemplateResponse(
+            request, "plan_edit.html", context, status_code=409
+        )
+    except PlanError as exc:
+        if exc.code == "RESEARCH_BRIEF_TOO_LONG":
+            context = _plan_edit_context(
+                watch,
+                plan,
+                assist_brief=research_brief,
+                assist_error=ASSIST_BRIEF_TOO_LONG,
+            )
+            return templates.TemplateResponse(
+                request, "plan_edit.html", context, status_code=422
+            )
+        return RedirectResponse(
+            f"/watches/{watch_id}?error=plan-stale&code={exc.code}",
+            status_code=303,
+        )
+
+    return RedirectResponse(
+        f"/watches/{watch_id}/plans/{new_plan.version}/edit?assisted=1",
+        status_code=303,
+    )
+
+
+@router.get("/watches/{watch_id}/plans/{version}/assist-status")
+async def plan_assist_status(
+    watch_id: uuid.UUID,
+    version: int,
+    session: SessionDep,
+):
+    plan = await session.scalar(
+        select(PlanVersion).where(
+            PlanVersion.watch_id == watch_id,
+            PlanVersion.version == version,
+        )
+    )
+    if plan is None:
+        return JSONResponse({"code": "PLAN_NOT_FOUND"}, status_code=404)
+    plan_json = plan.plan_json if isinstance(plan.plan_json, dict) else {}
+    if plan_json:
+        return JSONResponse({"state": "completed", "error": ""})
+    generation_job = await _latest_plan_generation_job(session, plan.id)
+    if generation_job is None:
+        return JSONResponse({"state": "ready", "error": ""})
+    if generation_job.status in (
+        JobStatus.PENDING.value,
+        JobStatus.RUNNING.value,
+    ):
+        return JSONResponse({"state": "pending", "error": ""})
+    if generation_job.status == JobStatus.FAILED.value:
+        return JSONResponse(
+            {
+                "state": "failed",
+                "error": ((generation_job.last_error or "").strip())[:2000],
+            }
+        )
+    return JSONResponse({"state": "completed", "error": ""})
 
 
 @router.get("/watches/{watch_id}", response_class=HTMLResponse)
@@ -820,6 +1323,7 @@ async def watch_page(
             "action_error": action_error,
             "impact_preview": impact_preview,
             "impact_preview_fresh": impact_preview_fresh,
+            "pipeline_steps": _watch_pipeline(watch, latest_plan, checkpoints),
         },
     )
 
@@ -896,6 +1400,9 @@ async def run_page(
         "failed": sum(1 for paper in run_papers if paper.screening_status == "FAILED"),
         "pending": sum(1 for paper in run_papers if paper.screening_status == "PENDING"),
     }
+    stage_done = sum(
+        1 for stage in stages if stage.status in ("SUCCEEDED", "SKIPPED")
+    )
     dataset = (
         await session.get(DatasetVersion, run.dataset_version_id)
         if run.dataset_version_id
@@ -926,6 +1433,11 @@ async def run_page(
             "dataset": dataset,
             "digest": digest,
             "run_notification": run_notification,
+            "stage_done": stage_done,
+            "stage_total": len(stages),
+            "stage_percent": (
+                round(stage_done / len(stages) * 100) if stages else 0
+            ),
         },
     )
 
@@ -959,6 +1471,12 @@ async def papers_page(
         .limit(200)
     )
     rows = (await session.execute(statement)).all()
+    status_rows = await session.execute(
+        select(WatchPaper.inclusion_status, func.count())
+        .where(WatchPaper.watch_id == watch.id)
+        .group_by(WatchPaper.inclusion_status)
+    )
+    status_counts = {value: int(count) for value, count in status_rows}
     return templates.TemplateResponse(
         request,
         "papers.html",
@@ -967,6 +1485,8 @@ async def papers_page(
             "rows": rows,
             "status": status,
             "q": q,
+            "status_counts": status_counts,
+            "library_total": sum(status_counts.values()),
         },
     )
 
