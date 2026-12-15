@@ -87,9 +87,9 @@ cp .env.example .env
 docker compose up --build
 ```
 
-服务包括 `db`、一次性 `migrate`（执行 `alembic upgrade head`）、`api` 与 `worker`。`api` 与 `worker` 在迁移成功后启动；API 只绑定 `127.0.0.1:8000`，数据库只绑定 `127.0.0.1:5432`。Compose 会用容器内的 `DATABASE_URL` 覆盖 `.env` 中面向宿主机的那一条，使容器连接到 `db`。
+服务包括 `db`、一次性 `migrate`（执行 `alembic upgrade head`）、`api` 与 `worker`。`api` 与 `worker` 在迁移成功后启动；API 只绑定 `127.0.0.1:8000`，数据库只绑定 `127.0.0.1:5432`。Compose 会用容器内的 `DATABASE_URL` 覆盖 `.env` 中面向宿主机的那一条，使容器连接到 `db`。compose 文件显式声明 `name: researchflow`，因此项目目录名包含中文时 `docker compose` 仍可正常推导项目名。
 
-**验证说明：** 当前实现环境未安装 Docker。`Dockerfile`、`.dockerignore` 和 `docker-compose.yml` 已做静态检查，但本环境没有执行镜像构建或 `docker compose up --build`，不能报告这些文件已经端到端运行验证。
+**验证说明：** 2026-12-16 已在本机 Docker 29.9.2 / Compose v5.6.1 上完成端到端验证：`docker compose build` 成功；`docker compose up -d` 后 `db` 健康、`migrate` 退出码 0 并升级到 `0003 (head)`、`api` 与 `worker` 正常启动（Worker 日志出现 `worker started` 与 `scheduler started`）；`/health`、`/`、`/settings`、`/notifications` 与 `/api/v1/watches` 均正常返回；构建出的镜像不包含 `.env`。验证时本机 5432 已被其他容器占用，临时用 override 把 `db` 的宿主机端口映射到 55432（未改动默认配置）；验证后已执行 `docker compose down -v` 清理。验证依赖镜像拉取，本次通过本机可用的镜像源拉取基础镜像后完成构建，未验证从公共 Docker Hub 直接拉取的网络路径。
 
 ## 用 API 创建 Watch（可选）
 
