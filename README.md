@@ -1,5 +1,11 @@
 # ResearchFlow AI V2.0
 
+> **外部下载者快速开始（Docker 三步）**
+> 1. 安装 Docker Desktop，克隆仓库后执行 `cp .env.example .env`。
+> 2. 编辑 `.env`：设置 URL-safe 的 `POSTGRES_PASSWORD`，填入自己的 `DEEPSEEK_API_KEY`（可选 `OPENALEX_API_KEY` 与 `SMTP_*`）。
+> 3. 执行 `docker compose up --build`，打开 <http://127.0.0.1:8000/>，在 `/settings` 配置收件人、通知开关与月度预算。
+> 详细配置、本机手动启动、Windows 一键启动与排障见下方各章节。
+
 研究小组自用的定期学术论文追踪系统。当前版本覆盖“新建主题 → 计划草案 → Pilot → 人工批准 → 基线候选数据集 → 增量检查点与 DELTA → 自动检查计划 → Borderline 人工审核 → 多格式导出 → 检查摘要与邮件通知”的完整闭环，并支持计划编辑、计划变更影响预览、失败告警与全系统月度预算保护。摘要字段抽取、证据与全文按需属于后续阶段。
 
 ## 范围与边界
