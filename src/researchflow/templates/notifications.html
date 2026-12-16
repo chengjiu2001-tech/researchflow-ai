@@ -1,0 +1,78 @@
+{% extends "base.html" %}
+{% from "_ui.html" import stat, empty_state %}
+{% block title %}通知 · ResearchFlow AI{% endblock %}
+{% block content %}
+<section class="page-head">
+  <div style="min-width: 0">
+    <div class="breadcrumbs">
+      <a href="/">研究主题</a><span class="sep">/</span><span>通知</span>
+    </div>
+    <h1>通知</h1>
+    <p class="lede">最近 100 条通知，按创建时间倒序。邮件投递为至少一次语义，极端情况下可能收到重复邮件。</p>
+    <div class="meta-row">
+      <a href="/settings">通知设置</a>
+      <span class="sep">·</span>
+      <a href="/">返回工作台</a>
+    </div>
+  </div>
+</section>
+
+<div class="stat-grid">
+  {{ stat("通知总数", notification_summary.total, "最近 100 条内", "accent") }}
+  {{ stat("已发送", notification_summary.sent, "成功投递", "ok") }}
+  {{ stat("失败", notification_summary.failed, "重试耗尽或需要重发", "danger") }}
+  {{ stat("待发送", notification_summary.pending, "排队或投递中", "warn") }}
+</div>
+
+<div class="card">
+  <div class="card-header">
+    <div>
+      <h2>投递记录</h2>
+      <p class="sub">失败或跳过的通知可以重发；已发送记录只读。</p>
+    </div>
+    <a class="button small" href="/settings">通知设置</a>
+  </div>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>类型</th><th>邮件主题</th><th>Run</th><th>主题</th><th>摘要</th><th>状态</th><th>创建 / 发送</th><th class="num">尝试</th><th>错误 / 跳过</th><th>操作</th></tr>
+      </thead>
+      <tbody>
+        {% for notification in notifications %}
+        <tr>
+          <td class="tight">{{ NOTIFICATION_KIND_LABELS.get(notification.kind, notification.kind) }}</td>
+          <td style="min-width: 210px" class="table-title">{{ notification.subject }}</td>
+          <td class="tight">
+            {% if notification.run_id %}<a href="/runs/{{ notification.run_id }}">Run {{ (notification.run_id|string)[:8] }}</a>{% else %}<span class="muted">—</span>{% endif %}
+          </td>
+          <td>
+            {% if notification.watch_id and watch_names.get(notification.watch_id) %}<a href="/watches/{{ notification.watch_id }}">{{ watch_names.get(notification.watch_id) }}</a>{% else %}<span class="muted">—</span>{% endif %}
+          </td>
+          <td class="tight">{% if notification.digest_id %}<a href="/digests/{{ notification.digest_id }}">查看</a>{% else %}<span class="muted">—</span>{% endif %}</td>
+          <td>
+            <span class="badge {{ notification.status|status_tone }}" title="{{ notification.status }}">{{ NOTIFICATION_STATUS_LABELS.get(notification.status, notification.status) }}</span>
+          </td>
+          <td class="tight">
+            <div>{{ notification.created_at|local_time }}</div>
+            {% if notification.sent_at %}<div class="muted small">{{ notification.sent_at|local_time }}</div>{% endif %}
+          </td>
+          <td class="num">{{ notification.attempts }}</td>
+          <td style="min-width: 160px">
+            {% if notification.last_error %}<code>{{ notification.last_error }}</code>
+            {% elif notification.skip_reason %}{{ SKIP_REASON_LABELS.get(notification.skip_reason, "已跳过") }} <code>{{ notification.skip_reason }}</code>
+            {% else %}<span class="muted">—</span>{% endif %}
+          </td>
+          <td>
+            {% if notification.status in ["FAILED", "SKIPPED"] %}
+              <button type="button" class="small" data-action="/notifications/{{ notification.id }}/retry">重发</button>
+            {% else %}<span class="muted">—</span>{% endif %}
+          </td>
+        </tr>
+        {% else %}
+        <tr class="empty-row"><td colspan="10">还没有通知。</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}

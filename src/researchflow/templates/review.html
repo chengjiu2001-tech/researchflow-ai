@@ -1,0 +1,116 @@
+{% extends "base.html" %}
+{% from "_ui.html" import status_badge, stat, empty_state %}
+{% block title %}Borderline 人工审核 · {{ watch.name }}{% endblock %}
+{% block content %}
+<section class="page-head">
+  <div style="min-width: 0">
+    <div class="breadcrumbs">
+      <a href="/">研究主题</a><span class="sep">/</span>
+      <a href="/watches/{{ watch.id }}">{{ watch.name }}</a><span class="sep">/</span>
+      <span>Borderline 人工审核</span>
+    </div>
+    <h1>{{ watch.name }} · Borderline 人工审核</h1>
+    <p class="lede">模型无法确定归属的论文集中在这里。人工结论优先，后续自动筛选不会覆盖人工判断。</p>
+    <div class="meta-row">
+      <a href="/watches/{{ watch.id }}">返回主题</a>
+      <span class="sep">·</span>
+      <a href="/watches/{{ watch.id }}/papers">候选论文</a>
+    </div>
+  </div>
+</section>
+
+{% if reviewed %}
+<div class="notice">审核已保存：{{ reviewed }}。该论文会立即从待审核表移出，并出现在对应的 Included / Excluded 导出中；已发布数据集快照不会改变。</div>
+{% endif %}
+{% if error %}
+<div class="warning error">{{ error }}</div>
+{% endif %}
+
+<div class="review-overview">
+  {{ stat("当前 Borderline 待审核", papers|length, "需要人工判断", "warn") }}
+  <div class="review-policy">
+    <div class="review-policy-row">
+      <span class="badge violet no-dot">人工优先</span>
+      <p><strong>人工结论优先</strong> 后续自动筛选不会覆盖人工判断。</p>
+    </div>
+    <div class="review-policy-row">
+      <span class="badge neutral no-dot">快照只读</span>
+      <p><strong>已发布数据集保持不变</strong> 审核只更新实时文献库。</p>
+    </div>
+  </div>
+</div>
+
+{% if papers %}
+<div class="card">
+  <div class="card-header">
+    <div>
+      <h2>批量导出当前待审核集合</h2>
+      <p class="sub">选择 CSV、RIS 或 BibTeX。RIS 可直接导入 EndNote。</p>
+    </div>
+  </div>
+  <div class="button-row">
+    {% for label, fmt in [("CSV", "csv"), ("RIS（EndNote）", "ris"), ("BibTeX", "bibtex")] %}
+      <a class="button" href="/api/v1/watches/{{ watch.id }}/papers/export?status=BORDERLINE&amp;format={{ fmt }}">{{ label }}</a>
+    {% endfor %}
+  </div>
+</div>
+
+<div class="review-list">
+  {% for paper in papers %}
+  <article class="review-item">
+    <div style="min-width: 0">
+      {% set href = (paper.url or "")|safe_http_url %}
+      <h3 class="review-title">
+        {% if href %}<a href="{{ href }}" rel="noopener noreferrer" target="_blank">{{ paper.title }}</a>{% else %}{{ paper.title }}{% endif %}
+      </h3>
+      <div class="meta-row">
+        <span>{{ paper.authors|join(", ") }}</span>
+        {% if paper.publication_date %}<span class="sep">·</span><span>{{ paper.publication_date }}</span>{% endif %}
+        {% if paper.venue %}<span class="sep">·</span><span>{{ paper.venue }}</span>{% endif %}
+      </div>
+      <div class="chip-row" style="margin-top: 8px">
+        {% if paper.doi %}<span class="chip">DOI: {{ paper.doi }}</span>{% endif %}
+        {% if paper.arxiv_id %}<span class="chip">arXiv: {{ paper.arxiv_id }}</span>{% endif %}
+        {% for source in paper.sources or [] %}
+          <span class="chip source">{{ SOURCE_LABELS.get(source, source) }}</span>
+        {% endfor %}
+      </div>
+      <div class="review-details">
+        <div class="review-signal">
+          {{ status_badge(paper.auto_decision or "BORDERLINE") }}
+          {% if paper.auto_confidence %}<span class="chip">置信度 {{ paper.auto_confidence }}</span>{% endif %}
+          {% if paper.auto_rationale %}<div class="review-reason">{{ paper.auto_rationale }}</div>{% endif %}
+          {% if paper.criteria_hit %}<div class="muted small" style="margin-top: 6px">命中：{{ paper.criteria_hit|join("；") }}</div>{% endif %}
+        </div>
+        {% if paper.abstract %}
+        <details>
+          <summary>查看摘要</summary>
+          <p>{{ paper.abstract }}</p>
+        </details>
+        {% else %}
+        <p class="muted small" style="margin: 0">无摘要</p>
+        {% endif %}
+      </div>
+    </div>
+    <aside class="review-actions">
+      <form method="post" action="/watches/{{ watch.id }}/papers/{{ paper.paper_id }}/review">
+        <div class="field">
+          <label for="note-{{ paper.paper_id }}">审核备注（可选）</label>
+          <input id="note-{{ paper.paper_id }}" name="note" maxlength="2000" placeholder="记录判断依据，便于以后复核">
+        </div>
+        <div class="button-row">
+          <button type="submit" name="decision" value="INCLUDED" class="primary">纳入</button>
+          <button type="submit" name="decision" value="EXCLUDED">排除</button>
+        </div>
+        <p class="field-hint" style="margin: 10px 0 0">保存后该论文立即从待审核列表移出；已发布数据集快照不会改变。</p>
+      </form>
+    </aside>
+  </article>
+  {% endfor %}
+</div>
+{% else %}
+<div class="card">
+  {{ empty_state("当前没有需要人工审核的 Borderline 论文", "自动筛选新产生的 Borderline 会出现在这里。你仍可在候选论文页按状态导出。", "✓") }}
+</div>
+{% endif %}
+{% endblock %}

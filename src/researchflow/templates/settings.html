@@ -1,0 +1,112 @@
+{% extends "base.html" %}
+{% from "_ui.html" import budget_meter %}
+{% block title %}设置 · ResearchFlow AI{% endblock %}
+{% block content %}
+<section class="page-head">
+  <div style="min-width: 0">
+    <div class="breadcrumbs">
+      <a href="/">研究主题</a><span class="sep">/</span><span>设置</span>
+    </div>
+    <h1>设置</h1>
+    <p class="lede">管理全系统月度预算、邮件收件人与 SMTP 配置状态。SMTP 密码只从 .env 读取，不会进入本页或通知内容。</p>
+    <div class="meta-row">
+      <a href="/notifications">查看通知记录</a>
+      <span class="sep">·</span>
+      <a href="/">返回工作台</a>
+    </div>
+  </div>
+</section>
+
+{% if saved %}<div class="notice">设置已保存。开关与收件人变更只影响后续通知。</div>{% endif %}
+{% if test_sent %}<div class="notice">测试邮件已发送，请检查收件箱。</div>{% endif %}
+{% if test_error %}<div class="warning error">{{ test_error }}</div>{% endif %}
+{% for error in errors %}<div class="warning error">{{ error }}</div>{% endfor %}
+
+<div class="card">
+  <div class="card-header">
+    <div>
+      <h2>本月占用</h2>
+      <p class="sub">按 Asia/Shanghai 自然月统计，全系统共用一个上限。</p>
+    </div>
+    {% if budget.get("enabled") %}
+      {% if budget.get("overage_usd", "0.00") != "0.00" %}
+        <span class="badge danger">已超限</span>
+      {% else %}
+        <span class="badge ok">预算保护中</span>
+      {% endif %}
+    {% else %}
+      <span class="badge warn">未启用</span>
+    {% endif %}
+  </div>
+  {% if not budget.get("enabled") %}
+    <div class="warning">月度预算当前未启用；以下数字仍按同一公式计算，仅用于审计。</div>
+  {% endif %}
+  {{ budget_meter(budget) }}
+  <div class="kv-grid" style="margin-top: 16px">
+    <div class="kv"><div class="kv-label">月份</div><div class="kv-value">{{ budget.get("period", "") }}</div></div>
+    <div class="kv"><div class="kv-label">已花</div><div class="kv-value">${{ budget.get("spent_usd", "0.00") }}</div></div>
+    <div class="kv"><div class="kv-label">预占</div><div class="kv-value">${{ budget.get("reserved_usd", "0.00") }}</div></div>
+    <div class="kv"><div class="kv-label">占用</div><div class="kv-value">${{ budget.get("committed_usd", "0.00") }} / ${{ budget.get("limit_usd", "0.00") }}</div></div>
+  </div>
+  {% if budget.get("overage_usd", "0.00") != "0.00" %}
+    <div class="warning">已超出月度上限 ${{ budget.get("overage_usd") }}。</div>
+  {% endif %}
+  <p class="muted small" style="margin-top: 12px">“预占”是未结束运行剩余预算与计划生成预留之和；修改上限不会取消已排队或已开始的运行。</p>
+</div>
+
+<div class="card">
+  <div class="card-header">
+    <div>
+      <h2>预算与邮件通知</h2>
+      <p class="sub">开关只影响邮件触发；每次 Run 的摘要仍始终生成。</p>
+    </div>
+  </div>
+  <form method="post" action="/settings">
+    <label class="check"><input type="checkbox" name="monthly_budget_enabled" value="1" {% if form.get("monthly_budget_enabled") %}checked{% endif %}> 启用全系统月度预算保护</label>
+    <div class="form-grid two" style="margin-top: 14px">
+      <div class="field">
+        <label for="monthly-budget-usd">月度上限（USD）</label>
+        <input id="monthly-budget-usd" type="text" name="monthly_budget_usd" value="{{ form.get('monthly_budget_usd', '') }}" size="10">
+      </div>
+      <div class="field">
+        <label for="email-recipients">收件人（最多 20 个，换行或逗号分隔）</label>
+        <textarea id="email-recipients" name="email_recipients" rows="4">{{ form.get("email_recipients", "") }}</textarea>
+      </div>
+    </div>
+    <fieldset>
+      <legend>邮件类型</legend>
+      <label class="check"><input type="checkbox" name="digest_email_enabled" value="1" {% if form.get("digest_email_enabled") %}checked{% endif %}> 每轮运行摘要邮件</label>
+      <label class="check"><input type="checkbox" name="failure_alerts_enabled" value="1" {% if form.get("failure_alerts_enabled") %}checked{% endif %}> 失败告警邮件</label>
+      <label class="check"><input type="checkbox" name="budget_alerts_enabled" value="1" {% if form.get("budget_alerts_enabled") %}checked{% endif %}> 月度预算阈值告警邮件</label>
+      <p class="field-hint" style="margin-top: 10px">“每轮运行摘要邮件”在每个非取消终态 Run 后发送纳入/待审核/排除统计，即使本轮无新增；关闭后，失败告警仍可单独发送。收件人和开关变更不会补发已结束运行的通知。</p>
+    </fieldset>
+    <div class="form-actions">
+      <button type="submit" class="primary">保存设置</button>
+    </div>
+  </form>
+</div>
+
+<div class="card">
+  <div class="card-header">
+    <div>
+      <h2>SMTP 状态</h2>
+      <p class="sub">主机、账号和密码只能通过 .env 配置；本页不读取、不显示密码。</p>
+    </div>
+    {% if smtp.configured %}<span class="badge ok">已配置</span>{% else %}<span class="badge warn">未配置</span>{% endif %}
+  </div>
+  <div class="kv-grid">
+    <div class="kv"><div class="kv-label">SMTP_HOST</div><div class="kv-value">{{ smtp.host or "—" }}</div></div>
+    <div class="kv"><div class="kv-label">端口</div><div class="kv-value">{{ smtp.port or "—" }}</div></div>
+    <div class="kv"><div class="kv-label">安全模式</div><div class="kv-value">{{ smtp.security }}</div></div>
+    <div class="kv"><div class="kv-label">SMTP_FROM</div><div class="kv-value">{{ smtp.from_address or "—" }}</div></div>
+  </div>
+  {% if not smtp.configured %}
+    <div class="warning">缺失项：{{ smtp.missing|join(", ") }}</div>
+    <p class="muted small">请在 .env 中补齐以上变量，然后重启服务。测试邮件不受月度预算限制。</p>
+  {% endif %}
+  <form method="post" action="/settings/test-email" class="form-actions">
+    <button type="submit">发送测试邮件</button>
+    <span class="muted small">真实投递前请确认收件人正确。</span>
+  </form>
+</div>
+{% endblock %}

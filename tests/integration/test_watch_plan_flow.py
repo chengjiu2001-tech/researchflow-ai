@@ -867,7 +867,7 @@ async def test_impact_preview_required_maps_to_409(db_session, monkeypatch):
     watch = await make_watch(db_session)
     await make_plan(db_session, watch, pilot={"success": True})
 
-    async def fake_activate(session, watch, plan):
+    async def fake_activate(session, watch, plan, **kwargs):
         raise ApprovalError("IMPACT_PREVIEW_REQUIRED")
 
     monkeypatch.setattr("researchflow.api.plans.activate_plan", fake_activate)

@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>{{ period }} 月度预算提醒</title></head>
+<body style="margin:0;padding:24px;background:#f6f7f9;color:#1f2937;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;">
+  <div style="max-width:640px;margin:0 auto;background:#ffffff;border:1px solid #e5e7eb;border-radius:8px;padding:24px;">
+    <h1 style="font-size:22px;margin:0 0 16px;">
+      {% if threshold == 100 %}月度预算已达上限{% else %}月度预算已使用 80%{% endif %}
+    </h1>
+    <p>月份：{{ period }}</p>
+    <p>触发阈值：{{ threshold }}%</p>
+    <p>上限：${{ budget.limit_usd }}</p>
+    <p>已花：${{ budget.spent_usd }}</p>
+    <p>预占：${{ budget.reserved_usd }}</p>
+    <p>占用：${{ budget.committed_usd }}</p>
+    <p>可用：${{ budget.available_usd }}</p>
+    {% if threshold == 100 %}
+    <p>新的付费计划/付费运行已被阻止。0 预算运行与 FUTURE_ONLY 计划批准不受影响；已排队或正在运行的 Run 可以继续。</p>
+    {% else %}
+    <p>预算尚未耗尽，但请留意后续付费工作。</p>
+    {% endif %}
+    <p><a href="{{ settings_url }}">打开设置页</a></p>
+    <p style="color:#6b7280;">本邮件由 ResearchFlow AI 自动发送；金额为生成时的快照。</p>
+  </div>
+</body>
+</html>

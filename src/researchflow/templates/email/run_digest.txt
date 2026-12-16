@@ -1,0 +1,55 @@
+ResearchFlow AI 检查摘要
+
+本邮件由 ResearchFlow AI 自动发送。
+{% if run_alert %}
+注意：本次检查包含告警，请查看摘要与站内 digest。
+{% endif %}
+
+主题：{{ watch.name }}
+问题：{{ watch.question }}
+
+Run 状态：{{ run.status_label }}
+模式 / 触发：{{ run.mode_label }} / {{ run.trigger_label }}
+开始时间（Asia/Shanghai）：{{ run.started_at_display }}
+完成时间（Asia/Shanghai）：{{ run.finished_at_display }}
+实际成本 / 单次预算：${{ run.actual_cost_usd }} / ${{ run.budget_limit_usd }}
+
+本次计数：候选 {{ counts.candidates }}，纳入 {{ counts.included }}，待审核 {{ counts.borderline }}，排除 {{ counts.excluded }}，筛选失败 {{ counts.failed }}，待筛选 {{ counts.pending }}，已知跳过 {{ counts.known_skipped }}。
+
+本次纳入 / 待审核：
+{% for paper in papers %}
+- {{ paper.title }}
+  作者：{{ paper.authors_text }}{% if paper.publication_date %}；日期：{{ paper.publication_date }}{% endif %}{% if paper.venue %}；期刊：{{ paper.venue }}{% endif %}；状态：{{ paper.status_label }}
+{% if paper.doi %}  DOI：{{ paper.doi }}（{{ paper.doi_url }}）{% endif %}
+{% if paper.arxiv_id %}  arXiv：{{ paper.arxiv_id }}（{{ paper.arxiv_url }}）{% endif %}
+{% if paper.link %}  链接：{{ paper.link }}{% elif paper.url_text %}  链接文本：{{ paper.url_text }}{% endif %}
+{% if paper.rationale %}  理由：{{ paper.rationale }}{% endif %}
+{% if paper.confidence_band %}  置信度：{{ paper.confidence_band }}{% endif %}
+{% else %}
+本轮没有新增纳入或待审核论文。
+{% endfor %}
+{% if remaining_count %}另有 {{ remaining_count }} 篇，请查看站内 digest：{{ links.digest }}{% endif %}
+
+逐来源状态：
+{% for source in sources %}
+- {{ source.source }}：{{ source.status_label }}（新 {{ source.records_new }}，已知 {{ source.records_known }}）{% if source.gap_summary != "—" %}；{{ source.gap_summary }}{% endif %}
+{% else %}
+- 无来源记录。
+{% endfor %}
+
+警告：
+{% for warning in warnings %}
+- {{ warning.code }}：{{ warning.summary }}
+{% else %}
+- 无。
+{% endfor %}
+
+月度预算：
+{% if not budget.enabled %}未启用（以下仍按同一口径计算）。
+{% endif %}月份 {{ budget.period }}，上限 ${{ budget.limit_usd }}，已花 ${{ budget.spent_usd }}，预占 ${{ budget.reserved_usd }}，占用 ${{ budget.committed_usd }}，可用 ${{ budget.available_usd }}。
+
+Digest：{{ links.digest }}
+Run：{{ links.run }}
+主题：{{ links.watch }}
+Borderline 审核：{{ links.review }}
+设置：{{ links.settings }}

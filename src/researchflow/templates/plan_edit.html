@@ -1,0 +1,238 @@
+{% extends "base.html" %}
+{% from "_ui.html" import status_badge %}
+{% block title %}编辑计划 v{{ plan.version }} · ResearchFlow AI{% endblock %}
+{% block content %}
+<section class="page-head">
+  <div style="min-width: 0">
+    <div class="breadcrumbs">
+      <a href="/">研究主题</a><span class="sep">/</span>
+      <a href="/watches/{{ watch.id }}">{{ watch.name }}</a><span class="sep">/</span>
+      <span>编辑计划 v{{ plan.version }}</span>
+    </div>
+    <h1>编辑计划 v{{ plan.version }}</h1>
+    <div class="meta-row">
+      {{ status_badge(plan.status) }}
+      <span class="raw-status">{{ plan.status }}</span>
+      {% if generation_pending %}
+        <span class="sep">·</span>
+        <span>AI 正在生成 v{{ plan.version }}，生成完成后即可检查并修改。</span>
+      {% else %}
+        <span class="sep">·</span>
+        <span>保存后将创建 <strong>v{{ next_version }}</strong> 新版本，原版本不变。</span>
+      {% endif %}
+    </div>
+    <p class="muted small" style="margin-top: 8px">
+      {% if not generation_pending %}
+        {% if is_active %}当前 v{{ plan.version }} 会继续生效，直到新版本重新通过 Pilot 并被批准。{% else %}新版本需要进行 Pilot 并重新批准。{% endif %}
+      {% endif %}
+    </p>
+  </div>
+</section>
+
+{% if errors %}
+<div class="warning error">
+  <strong>计划内容未保存，请检查：</strong>
+  <ul>
+    {% for error in errors %}<li>{{ error }}</li>{% endfor %}
+  </ul>
+</div>
+{% endif %}
+
+{% if assist_error %}
+<div class="warning error">{{ assist_error }}</div>
+{% endif %}
+
+{% if generation_pending %}
+<div class="card">
+  <div class="card-header">
+    <div>
+      <h2>AI 正在生成计划</h2>
+      <p class="sub">正在根据研究问题描述生成 v{{ plan.version }} 的主题、摘要、概念、查询、纳排标准和字段定义。</p>
+    </div>
+    <span class="badge info">后台处理中</span>
+  </div>
+  <div class="loader">
+    <span class="spinner" aria-hidden="true"></span>
+    <div>
+      <strong>生成完成后本页会自动刷新</strong>
+      <div class="muted small">也可以手动刷新。生成由后台 Worker 执行；若 Worker 未运行，任务会一直停留在待处理状态。</div>
+    </div>
+  </div>
+  <div class="field" style="margin-top: 18px">
+    <label>研究问题描述</label>
+    <pre>{{ assist_brief }}</pre>
+  </div>
+  <div class="button-row" style="margin-top: 16px">
+    <a class="button" href="/watches/{{ watch.id }}/plans/{{ plan.version }}/edit">刷新状态</a>
+    <a class="button ghost" href="/watches/{{ watch.id }}">返回主题</a>
+  </div>
+</div>
+<script>
+  (() => {
+    const statusUrl = {{ assist_status_url|tojson }};
+    let attempts = 0;
+    async function poll() {
+      attempts += 1;
+      try {
+        const response = await fetch(statusUrl, {
+          headers: {"Accept": "application/json"},
+          cache: "no-store",
+        });
+        if (response.ok) {
+          const payload = await response.json();
+          if (payload.state === "completed" || payload.state === "failed") {
+            window.location.reload();
+            return;
+          }
+        }
+      } catch (error) {
+        // Keep polling; a transient network error should not strand the page.
+      }
+      if (attempts < 150) {
+        window.setTimeout(poll, 2000);
+      }
+    }
+    window.setTimeout(poll, 1500);
+  })();
+</script>
+{% else %}
+{% if generation_error %}
+<div class="warning error">
+  <strong>AI 生成失败：</strong> {{ generation_error }}
+  <div class="muted">可以修改研究问题描述后重试，或手动填写下面的计划。</div>
+</div>
+{% elif assist_generated %}
+<div class="notice">
+  AI 已根据研究问题描述填写计划。请检查并修改内容，确认无误后保存为新计划版本。
+</div>
+{% endif %}
+
+{% if plan_validation_errors %}
+<div class="warning error">
+  <strong>当前计划未通过校验：</strong>
+  <ul>
+    {% for error in plan_validation_errors %}<li>{{ error }}</li>{% endfor %}
+  </ul>
+</div>
+{% endif %}
+
+<div class="card ai-card">
+  <div class="ai-heading">
+    <span class="ai-mark" aria-hidden="true">AI</span>
+    <div>
+      <h2 style="margin: 0">AI 辅助填写</h2>
+      <p class="sub" style="margin: 3px 0 0">描述研究问题，让 Agent 生成一版可编辑的计划。</p>
+    </div>
+  </div>
+  <p class="muted small">
+    只需描述研究问题、研究对象、时间范围和关注点。提交后将创建 v{{ next_version }}，
+    并调用 DeepSeek 生成主题、摘要、概念、逐源查询、纳排标准和字段定义。
+    生成完成后可继续手动修改，再保存为新的计划版本。
+  </p>
+  <form method="post" action="/watches/{{ watch.id }}/plans/{{ plan.version }}/assist">
+    <div class="field">
+      <label for="research-brief">研究问题描述</label>
+      <textarea id="research-brief" name="research_brief" rows="7" maxlength="6000" required>{{ assist_brief }}</textarea>
+      <span class="field-hint">最多 6000 个字符。检索来源由主题设置固定：{{ watch.sources|join(", ") }}。如需更换来源，请新建主题。起始日期和截止日期可以留空；截止日期留空表示持续更新。</span>
+    </div>
+    <div class="form-actions" style="border-top: 0; padding-top: 0; margin-top: 4px">
+      <button type="submit" class="primary">AI 生成并填入</button>
+      <span class="muted small">生成会消耗模型调用额度，并计入月度预算。</span>
+    </div>
+  </form>
+</div>
+
+<div class="section">
+  <h2>手动编辑计划</h2>
+  <span class="muted">所有字段都可以在 AI 生成后继续调整</span>
+</div>
+
+<form method="post" action="/watches/{{ watch.id }}/plans/{{ plan.version }}/edit">
+  <div class="card">
+    <div class="card-header">
+      <div>
+        <h2>主题与范围</h2>
+        <p class="sub">主题和摘要会出现在摘要邮件与数据集说明中。</p>
+      </div>
+    </div>
+    <div class="field">
+      <label for="plan-topic">主题</label>
+      <input id="plan-topic" name="topic" value="{{ form.topic }}" maxlength="300" required>
+    </div>
+    <div class="field">
+      <label for="plan-summary">摘要</label>
+      <textarea id="plan-summary" name="summary" rows="3">{{ form.summary }}</textarea>
+    </div>
+    <div class="field">
+      <label for="plan-concepts">概念（每行一个）</label>
+      <textarea id="plan-concepts" name="concepts" rows="4">{{ form.concepts }}</textarea>
+    </div>
+    <div class="form-grid">
+      <div class="field">
+        <label for="plan-time-from">起始日期</label>
+        <input id="plan-time-from" type="date" name="time_from" value="{{ form.time_from }}">
+      </div>
+      <div class="field">
+        <label for="plan-time-to">截止日期（留空表示持续更新）</label>
+        <input id="plan-time-to" type="date" name="time_to" value="{{ form.time_to }}">
+      </div>
+    </div>
+    <p class="muted small">检索来源由主题设置固定：{{ watch.sources|join(", ") }}。如需更换来源，请新建主题。</p>
+  </div>
+
+  <div class="card">
+    <div class="card-header">
+      <div>
+        <h2>检索查询</h2>
+        <p class="sub">每个来源必须有一条查询，且使用对应来源的语法。</p>
+      </div>
+    </div>
+    {% for source in watch.sources %}
+    <div class="field">
+      <label for="query-{{ source }}">{{ source_labels.get(source, source) }} 查询</label>
+      <textarea id="query-{{ source }}" name="query_{{ source }}" rows="3" required>{{ form.queries.get(source, "") }}</textarea>
+    </div>
+    {% endfor %}
+    <p class="muted small">OpenAlex 不要使用 arXiv 的 <code>all:</code> 前缀；arXiv 查询必须带字段前缀。</p>
+  </div>
+
+  <div class="card">
+    <div class="card-header">
+      <div>
+        <h2>纳排标准</h2>
+        <p class="sub">模型会按这些规则判断纳入、排除或 Borderline。</p>
+      </div>
+    </div>
+    <div class="form-grid two">
+      <div class="field">
+        <label for="plan-inclusion">纳入标准（每行一条）</label>
+        <textarea id="plan-inclusion" name="inclusion_rules" rows="5">{{ form.inclusion_rules }}</textarea>
+      </div>
+      <div class="field">
+        <label for="plan-exclusion">排除标准（每行一条）</label>
+        <textarea id="plan-exclusion" name="exclusion_rules" rows="5">{{ form.exclusion_rules }}</textarea>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-header">
+      <div>
+        <h2>字段定义</h2>
+        <p class="sub">这些字段暴露给后续抽取与导出。</p>
+      </div>
+    </div>
+    <details>
+      <summary>高级：以 JSON 编辑抽取字段</summary>
+      <p class="muted small">每项包含 key、label、type（string / string_list / url / number / boolean / date）、required、source_scope（ABSTRACT / FULL_TEXT / EITHER）。</p>
+      <textarea name="field_schema_json" rows="16" spellcheck="false">{{ form.field_schema_json }}</textarea>
+    </details>
+  </div>
+
+  <div class="form-actions" style="border-top: 0; padding-top: 0">
+    <button type="submit" class="primary">保存为新计划版本</button>
+    <a class="button" href="/watches/{{ watch.id }}">取消</a>
+  </div>
+</form>
+{% endif %}
+{% endblock %}

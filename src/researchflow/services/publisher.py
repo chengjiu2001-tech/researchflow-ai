@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from researchflow.enums import (
     DatasetStatus,
     DecisionSource,
+    RunMode,
     RunStatus,
     ScreeningStatus,
     StageStatus,
@@ -69,12 +70,12 @@ def _effective_status(run_paper: RunPaper, watch_paper: WatchPaper) -> str:
 
 
 async def _manifest_papers(
-    session: AsyncSession, included: list[tuple[RunPaper, Paper, WatchPaper]]
+    session: AsyncSession, included: list[Paper]
 ) -> list[dict]:
     identifiers = (
         await session.scalars(
             select(PaperIdentifier)
-            .where(PaperIdentifier.paper_id.in_([paper.id for _, paper, _ in included]))
+            .where(PaperIdentifier.paper_id.in_([paper.id for paper in included]))
             .order_by(PaperIdentifier.is_primary.desc(), PaperIdentifier.id)
         )
     ).all()
@@ -85,7 +86,7 @@ async def _manifest_papers(
         )
 
     papers = []
-    for _, paper, _ in included:
+    for paper in included:
         paper_identifiers = identifiers_by_paper.get(paper.id, {})
         papers.append(
             {
@@ -157,27 +158,59 @@ async def publish_candidate_run(session: AsyncSession, run_id: uuid.UUID) -> Run
         await session.rollback()
         raise PublishError("WATCH_PAPER_MISSING")
 
-    statuses = [
-        _effective_status(run_paper, watch_paper)
+    is_cumulative = run.mode != RunMode.BASELINE.value
+    new_included = sum(
+        1
         for run_paper, _, watch_paper in rows
-    ]
-    counts = {"candidates": len(rows), **{key: 0 for key in COUNT_KEYS.values()}}
+        if _effective_status(run_paper, watch_paper)
+        == ScreeningStatus.INCLUDED.value
+    )
+    if is_cumulative:
+        live_rows = (
+            await session.execute(
+                select(Paper, WatchPaper)
+                .join(WatchPaper, WatchPaper.paper_id == Paper.id)
+                .where(WatchPaper.watch_id == run.watch_id)
+            )
+        ).all()
+        statuses = [watch_paper.inclusion_status for _, watch_paper in live_rows]
+        counts = {
+            "candidates": len(live_rows),
+            **{key: 0 for key in COUNT_KEYS.values()},
+        }
+        included = sorted(
+            [
+                paper
+                for paper, watch_paper in live_rows
+                if watch_paper.inclusion_status
+                == ScreeningStatus.INCLUDED.value
+            ],
+            key=lambda paper: (paper.title, str(paper.id)),
+        )
+        should_publish = new_included > 0
+    else:
+        statuses = [
+            _effective_status(run_paper, watch_paper)
+            for run_paper, _, watch_paper in rows
+        ]
+        counts = {"candidates": len(rows), **{key: 0 for key in COUNT_KEYS.values()}}
+        included = sorted(
+            [
+                paper
+                for run_paper, paper, watch_paper in rows
+                if _effective_status(run_paper, watch_paper)
+                == ScreeningStatus.INCLUDED.value
+            ],
+            key=lambda paper: (paper.title, str(paper.id)),
+        )
+        should_publish = bool(included)
+
     for status in statuses:
         count_key = COUNT_KEYS.get(status)
         if count_key is None:
             await session.rollback()
             raise PublishError(f"INVALID_SCREENING_STATUS:{status}")
         counts[count_key] += 1
-
-    included = sorted(
-        [
-            (run_paper, paper, watch_paper)
-            for run_paper, paper, watch_paper in rows
-            if _effective_status(run_paper, watch_paper)
-            == ScreeningStatus.INCLUDED.value
-        ],
-        key=lambda item: (item[1].title, str(item[1].id)),
-    )
 
     manifest_papers = await _manifest_papers(session, included) if included else []
 
@@ -201,7 +234,7 @@ async def publish_candidate_run(session: AsyncSession, run_id: uuid.UUID) -> Run
                 "candidate snapshot; Phase 2 review queue will resolve them",
             )
 
-        if included:
+        if should_publish:
             version_number = (
                 await session.scalar(
                     select(func.max(DatasetVersion.version_number)).where(
@@ -242,6 +275,12 @@ async def publish_candidate_run(session: AsyncSession, run_id: uuid.UUID) -> Run
                 "EXTRACTION_DEFERRED",
                 "Phase 0-1 publishes a candidate snapshot; field extraction "
                 "starts in Phase 2",
+            )
+        elif is_cumulative:
+            append_warning(
+                run,
+                "NO_NEW_INCLUDED_PAPERS",
+                "run added no included papers; current dataset kept",
             )
         else:
             append_warning(

@@ -33,7 +33,7 @@ class TimeRange(BaseModel):
 
 
 class Schedule(BaseModel):
-    frequency: Literal["weekly", "monthly"] = "weekly"
+    frequency: Literal["daily", "weekly", "monthly"] = "weekly"
     day: str = "SUN"
     time: str = "20:00"
     timezone: Literal["Asia/Shanghai"] = "Asia/Shanghai"

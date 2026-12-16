@@ -1,12 +1,16 @@
 from decimal import Decimal
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from researchflow.enums import PlanStatus, WatchStatus
 from researchflow.llm.gateway import LLMResult, LLMUsage, LLMValidationError
-from researchflow.llm.plan_agent import PLAN_PROMPT_VERSION, PLAN_SYSTEM
-from researchflow.models import ModelCall, PlanVersion, Watch
+from researchflow.llm.plan_agent import (
+    MAX_RESEARCH_BRIEF_CHARS,
+    PLAN_PROMPT_VERSION,
+    PLAN_SYSTEM,
+)
+from researchflow.models import Job, ModelCall, PlanVersion, Watch
 from researchflow.services.compiler import (
     FieldSpec,
     PlanDraft,
@@ -35,6 +39,16 @@ class FakePlanGateway:
             request_id="fake-request",
             input_hash="a" * 64,
         )
+
+
+class CapturingPlanGateway(FakePlanGateway):
+    def __init__(self, draft: PlanDraft):
+        super().__init__(draft)
+        self.kwargs: dict | None = None
+
+    async def complete_json(self, **kwargs):
+        self.kwargs = kwargs
+        return await super().complete_json(**kwargs)
 
 
 class InvalidPlanGateway:
@@ -107,7 +121,7 @@ async def open_plan_heads(db_session, watch_id) -> list[PlanVersion]:
 
 
 def test_plan_prompt_requires_one_query_per_source():
-    assert PLAN_PROMPT_VERSION == "plan.v2"
+    assert PLAN_PROMPT_VERSION == "plan.v3"
     assert "每个允许来源必须且只能有一条" in PLAN_SYSTEM
 
 
@@ -335,3 +349,79 @@ async def test_plan_validation_error_ledger_failure_keeps_original_error(
     assert stored is not None
     assert stored.status == PlanStatus.DRAFT.value
     assert stored.plan_json == {}
+
+
+@pytest.mark.asyncio
+async def test_plan_request_creates_plan_and_worker_job_atomically(db_session):
+    watch = await make_watch(db_session)
+
+    plan = await create_plan_request(db_session, watch.id)
+
+    job = await db_session.scalar(
+        select(Job).where(
+            Job.kind == "generate_plan",
+            Job.payload["plan_version_id"].astext == str(plan.id),
+        )
+    )
+    assert job is not None
+    assert job.status == "PENDING"
+    assert job.payload == {"plan_version_id": str(plan.id)}
+
+
+@pytest.mark.asyncio
+async def test_plan_request_stores_research_brief_for_the_worker(db_session):
+    watch = await make_watch(db_session)
+    brief = "重点研究长期记忆、评测方法与 2020 年以来的进展。"
+
+    plan = await create_plan_request(
+        db_session, watch.id, research_brief=brief
+    )
+
+    job = await db_session.scalar(
+        select(Job).where(
+            Job.kind == "generate_plan",
+            Job.payload["plan_version_id"].astext == str(plan.id),
+        )
+    )
+    assert job is not None
+    assert job.payload == {
+        "plan_version_id": str(plan.id),
+        "research_brief": brief,
+    }
+
+
+@pytest.mark.asyncio
+async def test_plan_request_rejects_overlong_research_brief_without_writes(db_session):
+    watch = await make_watch(db_session)
+
+    with pytest.raises(PlanError) as exc:
+        await create_plan_request(
+            db_session,
+            watch.id,
+            research_brief="x" * (MAX_RESEARCH_BRIEF_CHARS + 1),
+        )
+
+    assert exc.value.code == "RESEARCH_BRIEF_TOO_LONG"
+    assert (
+        await db_session.scalar(select(func.count()).select_from(PlanVersion))
+    ) == 0
+    assert (
+        await db_session.scalar(
+            select(func.count(Job.id)).where(Job.kind == "generate_plan")
+        )
+    ) == 0
+
+
+@pytest.mark.asyncio
+async def test_generation_forwards_research_brief_to_the_plan_prompt(db_session):
+    watch = await make_watch(db_session)
+    plan = await create_plan_request(db_session, watch.id)
+    gateway = CapturingPlanGateway(draft())
+    brief = "只关注 2021 年后的评测方法。"
+
+    await generate_plan_for_version(
+        db_session, plan.id, gateway, research_brief=brief
+    )
+
+    assert gateway.kwargs is not None
+    assert brief in gateway.kwargs["user"]

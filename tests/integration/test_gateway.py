@@ -204,6 +204,80 @@ async def test_schema_invalid_response_carries_the_paid_usage_and_cost(monkeypat
 
 @pytest.mark.asyncio
 @respx.mock
+async def test_truncated_response_reports_the_output_limit_and_paid_usage():
+    respx.post("https://api.deepseek.com/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "chat-truncated",
+                "model": "deepseek-v4-pro",
+                "choices": [
+                    {
+                        "message": {"content": '{"topic": "agent mem'},
+                        "finish_reason": "length",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 100,
+                    "completion_tokens": 3000,
+                    "completion_tokens_details": {"reasoning_tokens": 2500},
+                },
+            },
+        )
+    )
+    async with httpx.AsyncClient() as client:
+        gateway = DeepSeekGateway(make_settings(), client=client)
+        with pytest.raises(LLMValidationError) as excinfo:
+            await gateway.complete_json(
+                model="deepseek-v4-pro",
+                system="s",
+                user="u",
+                response_model=Answer,
+            )
+
+    assert "truncated" in str(excinfo.value)
+    assert excinfo.value.result.usage.output_tokens == 3000
+    assert excinfo.value.result.usage.thinking_tokens == 2500
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_empty_response_carries_paid_usage_for_accounting():
+    respx.post("https://api.deepseek.com/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "chat-empty",
+                "model": "deepseek-v4-pro",
+                "choices": [
+                    {"message": {"content": ""}, "finish_reason": "length"}
+                ],
+                "usage": {
+                    "prompt_tokens": 100,
+                    "completion_tokens": 3000,
+                    "completion_tokens_details": {"reasoning_tokens": 3000},
+                },
+            },
+        )
+    )
+    async with httpx.AsyncClient() as client:
+        gateway = DeepSeekGateway(make_settings(), client=client)
+        with pytest.raises(LLMValidationError) as excinfo:
+            await gateway.complete_json(
+                model="deepseek-v4-pro",
+                system="s",
+                user="u",
+                response_model=Answer,
+            )
+
+    assert "empty content" in str(excinfo.value)
+    assert "length" in str(excinfo.value)
+    assert excinfo.value.result.usage.output_tokens == 3000
+    assert excinfo.value.result.usage.thinking_tokens == 3000
+
+
+@pytest.mark.asyncio
+@respx.mock
 async def test_gateway_cost_matches_usage_and_off_peak_prices(monkeypatch):
     monkeypatch.setattr(
         "researchflow.llm.gateway.utcnow",
@@ -372,6 +446,26 @@ async def test_request_enforces_schema_and_thinking_flag():
     assert payload["max_tokens"] == 123
     assert "JSON Schema" in payload["messages"][1]["content"]
     assert '"answer"' in payload["messages"][1]["content"]
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_request_explicitly_disables_thinking_when_flag_is_false():
+    route = respx.post("https://api.deepseek.com/chat/completions").mock(
+        return_value=success_response()
+    )
+    async with httpx.AsyncClient() as client:
+        gateway = DeepSeekGateway(make_settings(), client=client)
+        await gateway.complete_json(
+            model="deepseek-flash",
+            system="system prompt",
+            user="user prompt",
+            response_model=Answer,
+            thinking=False,
+        )
+
+    payload = json.loads(route.calls.last.request.content)
+    assert payload["thinking"] == {"type": "disabled"}
 
 
 @pytest.mark.asyncio

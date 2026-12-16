@@ -247,6 +247,7 @@ async def test_watch_create_rejects_invalid_payload(overrides):
 
 
 def test_schedule_validation_normalizes_and_accepts_valid_values():
+    assert Schedule(frequency="daily", day="SUN", time="09:00").frequency == "daily"
     assert Schedule(day="fri").day == "FRI"
     assert Schedule(day="15").day == "15"
     assert Schedule(day="31").day == "31"

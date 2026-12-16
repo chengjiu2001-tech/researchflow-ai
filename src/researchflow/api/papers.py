@@ -3,17 +3,41 @@ from datetime import date
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Query
-from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from fastapi.responses import JSONResponse, Response
+from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from researchflow.db import get_session
 from researchflow.models import Paper, PaperIdentifier, Watch, WatchPaper
+from researchflow.services.exports import (
+    load_export_papers,
+    render_bibtex,
+    render_csv,
+    render_ris,
+)
+from researchflow.services.reviews import ReviewError, review_borderline_paper
 
 router = APIRouter(prefix="/watches", tags=["papers"])
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
 PaperStatus = Literal["ALL", "INCLUDED", "EXCLUDED", "BORDERLINE", "PENDING", "FAILED"]
+ExportFormat = Literal["csv", "ris", "bibtex"]
+
+EXPORT_MEDIA_TYPES = {
+    "csv": "text/csv",
+    "ris": "application/x-research-info-systems",
+    "bibtex": "application/x-bibtex",
+}
+EXPORT_RENDERERS = {
+    "csv": render_csv,
+    "ris": render_ris,
+    "bibtex": render_bibtex,
+}
+
+
+class PaperReviewRequest(BaseModel):
+    decision: Literal["INCLUDED", "EXCLUDED"]
+    note: str = Field(default="", max_length=2000)
 
 
 class PaperListItem(BaseModel):
@@ -98,4 +122,65 @@ async def list_papers(
         "total": int(total or 0),
         "limit": limit,
         "offset": offset,
+    }
+
+
+@router.get("/{watch_id}/papers/export")
+async def export_papers(
+    watch_id: uuid.UUID,
+    session: SessionDep,
+    format: ExportFormat = "csv",
+    status: PaperStatus = "ALL",
+    q: str = Query(default="", max_length=200),
+):
+    watch = await session.get(Watch, watch_id)
+    if watch is None:
+        return JSONResponse(status_code=404, content={"code": "WATCH_NOT_FOUND"})
+
+    papers = await load_export_papers(
+        session,
+        watch.id,
+        status=status,
+        q=q,
+    )
+    content = EXPORT_RENDERERS[format](papers).encode("utf-8")
+    suffix = "bib" if format == "bibtex" else format
+    filename = f"researchflow-{status.lower()}-{date.today():%Y%m%d}.{suffix}"
+    return Response(
+        content=content,
+        media_type=EXPORT_MEDIA_TYPES[format],
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "X-ResearchFlow-Record-Count": str(len(papers)),
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@router.post("/{watch_id}/papers/{paper_id}/review")
+async def review_paper(
+    watch_id: uuid.UUID,
+    paper_id: uuid.UUID,
+    payload: PaperReviewRequest,
+    session: SessionDep,
+):
+    try:
+        result = await review_borderline_paper(
+            session,
+            watch_id=watch_id,
+            paper_id=paper_id,
+            decision=payload.decision,
+            note=payload.note,
+        )
+    except ReviewError as exc:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"code": exc.code, "message": exc.message},
+        )
+    return {
+        "paper_id": result.paper_id,
+        "watch_paper_id": result.watch_paper_id,
+        "previous_status": result.previous_status,
+        "status": result.status,
+        "decision_id": result.decision_id,
     }
